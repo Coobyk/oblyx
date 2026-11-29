@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::doc::{Item, Page, Stroke};
 use crate::handwrite::profile::{GlyphEntry, NormalizedStroke, Profile};
+use crate::handwrite::text::{compose_latin_nfc, is_lowercase_word};
 
 const OVERLAP_EM: f32 = 0.08;
 const PLACEHOLDER_WIDTH_EM: f32 = 0.62;
@@ -276,10 +277,7 @@ impl<'a> Synthesizer<'a> {
     }
 
     fn word_fragment(&self, word: &str) -> Option<&crate::handwrite::profile::WordFragment> {
-        if !word
-            .chars()
-            .all(|c| c.is_ascii_lowercase() && c.is_ascii_alphabetic())
-        {
+        if !is_lowercase_word(word) {
             return None;
         }
         self.profile.words.iter().find(|w| w.word == word)
@@ -433,6 +431,7 @@ fn new_page(index: usize, width: f32, height: f32) -> Page {
 pub fn synthesize(text: &str, profile: &Profile, params: &SynthParams) -> SynthOutput {
     let params = sanitize(params);
     let mut synth = Synthesizer::new(profile, params.clone());
+    let text = compose_latin_nfc(text);
     let scale = params.font_size;
     let ascender_ratio = if profile.metrics.mean_x_height > 0.0 {
         (profile.metrics.mean_ascender / profile.metrics.mean_x_height).max(1.0)

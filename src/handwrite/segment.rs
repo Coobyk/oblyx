@@ -1,4 +1,5 @@
 use crate::handwrite::extract::{ExtractedLine, InkStroke, Segment, WordSpan};
+use crate::handwrite::text::compose_latin_nfc;
 
 const DENSITY_BIN: f32 = 1.0;
 const DENSITY_PAD: f32 = 1.5;
@@ -7,9 +8,10 @@ const MIN_SEGMENT_GAP: f32 = 1.5;
 fn char_weight(ch: char) -> f32 {
     match ch {
         ' ' => 1.7,
-        'i' | 'l' | 'j' | 'I' | '.' | ',' | '\'' | ':' | ';' | '!' | '|' => 0.65,
-        'm' | 'w' | 'M' | 'W' => 1.35,
-        c if c.is_ascii_uppercase() || c.is_ascii_digit() => 1.15,
+        'i' | 'l' | 'j' | 'I' | 'ì' | 'í' | 'î' | 'ï' | 'Ì' | 'Í' | 'Î' | 'Ï' | '.' | ','
+        | '\'' | ':' | ';' | '!' | '|' => 0.65,
+        'm' | 'w' | 'M' | 'W' | 'æ' | 'œ' | 'Æ' | 'Œ' => 1.35,
+        c if c.is_uppercase() || c.is_numeric() => 1.15,
         _ => 1.0,
     }
 }
@@ -338,6 +340,7 @@ pub fn propose_segments(
 }
 
 pub fn segment_line(line: &mut ExtractedLine) {
+    line.transcript = compose_latin_nfc(&line.transcript);
     if line.transcript.trim().is_empty() {
         line.segments = None;
         line.words.clear();
@@ -364,6 +367,15 @@ mod tests {
             width: 2.0,
             normalized_width: 2.0,
         }
+    }
+
+    #[test]
+    fn unicode_width_weights_follow_their_base_width_class() {
+        assert_eq!(char_weight('Ü'), char_weight('U'));
+        assert_eq!(char_weight('É'), char_weight('E'));
+        assert_eq!(char_weight('ï'), char_weight('i'));
+        assert_eq!(char_weight('Ï'), char_weight('I'));
+        assert_eq!(char_weight('œ'), char_weight('w'));
     }
 
     #[test]

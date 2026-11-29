@@ -2,6 +2,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 
+use crate::handwrite::text::compose_latin_nfc;
+
 pub const TEMPLATE_VERSION: u32 = 2;
 pub const TEMPLATE_ID: &str = "natural-capture-v2";
 pub const INSTRUCTION: &str =
@@ -338,7 +340,8 @@ fn custom_text_blocks(options: &TemplateOptions) -> Vec<String> {
     if options.text_source != TemplateTextSource::Custom {
         return Vec::new();
     }
-    custom_paragraphs(&options.custom_text)
+    let custom_text = compose_latin_nfc(&options.custom_text);
+    custom_paragraphs(&custom_text)
         .iter()
         .flat_map(|paragraph| chunk_custom_paragraph(paragraph))
         .take(CUSTOM_MAX_PAGES)
@@ -348,9 +351,11 @@ fn custom_text_blocks(options: &TemplateOptions) -> Vec<String> {
 fn char_print_width(ch: char) -> f32 {
     match ch {
         ' ' => 0.28,
-        'i' | 'l' | 'j' | '.' | ',' | '\'' | ':' | ';' | '!' | '|' => 0.24,
-        'm' | 'w' | 'M' | 'W' => 0.78,
-        c if c.is_ascii_uppercase() || c.is_ascii_digit() => 0.58,
+        'i' | 'l' | 'j' | 'ì' | 'í' | 'î' | 'ï' | '.' | ',' | '\'' | ':' | ';' | '!' | '|' => {
+            0.24
+        }
+        'm' | 'w' | 'M' | 'W' | 'æ' | 'œ' | 'Æ' | 'Œ' => 0.78,
+        c if c.is_uppercase() || c.is_numeric() => 0.58,
         _ => 0.46,
     }
 }
@@ -458,21 +463,87 @@ fn num(v: f32) -> String {
     if s == "-0" { "0".into() } else { s }
 }
 
+#[derive(Clone, Copy)]
+enum PdfTextEncoding {
+    WinAnsi,
+}
+
+impl PdfTextEncoding {
+    fn encode_char_into(self, ch: char, out: &mut Vec<u8>) -> bool {
+        match self {
+            Self::WinAnsi => {
+                if let Some(byte) = winansi_byte(ch) {
+                    out.push(byte);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn encode(self, text: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(text.len());
+        for ch in compose_latin_nfc(text).chars() {
+            if !self.encode_char_into(ch, &mut out) {
+                out.push(b'?');
+            }
+        }
+        out
+    }
+}
+
+fn winansi_byte(ch: char) -> Option<u8> {
+    let cp = ch as u32;
+    if cp <= 0x7f || (0xa0..=0xff).contains(&cp) {
+        return Some(cp as u8);
+    }
+    Some(match ch {
+        '€' => 0x80,
+        '‚' => 0x82,
+        'ƒ' => 0x83,
+        '„' => 0x84,
+        '…' => 0x85,
+        '†' => 0x86,
+        '‡' => 0x87,
+        'ˆ' => 0x88,
+        '‰' => 0x89,
+        'Š' => 0x8a,
+        '‹' => 0x8b,
+        'Œ' => 0x8c,
+        'Ž' => 0x8e,
+        '‘' => 0x91,
+        '’' => 0x92,
+        '“' => 0x93,
+        '”' => 0x94,
+        '•' => 0x95,
+        '–' => 0x96,
+        '—' => 0x97,
+        '˜' => 0x98,
+        '™' => 0x99,
+        'š' => 0x9a,
+        '›' => 0x9b,
+        'œ' => 0x9c,
+        'ž' => 0x9e,
+        'Ÿ' => 0x9f,
+        _ => return None,
+    })
+}
+
 fn pdf_escape(text: &str) -> String {
     let mut out = String::new();
-    for ch in text.chars() {
-        match ch {
-            '(' | ')' | '\\' => {
+    for byte in PdfTextEncoding::WinAnsi.encode(text) {
+        match byte {
+            b'(' | b')' | b'\\' => {
                 out.push('\\');
-                out.push(ch);
+                out.push(byte as char);
             }
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            // WinAnsi em dash. Keeping this as an octal escape avoids writing
-            // non-ASCII UTF-8 into a WinAnsi literal string.
-            '—' => out.push_str("\\227"),
-            c if (c as u32) < 128 => out.push(c),
-            _ => out.push('?'),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            0x20..=0x7e => out.push(byte as char),
+            _ => {
+                let _ = write!(out, "\\{byte:03o}");
+            }
         }
     }
     out
@@ -715,6 +786,66 @@ mod tests {
                 .iter()
                 .all(|block| !block.printed_lines.is_empty())
         );
+    }
+
+    #[test]
+    fn custom_latin_nfd_text_is_composed_before_layout() {
+        let spec = template_spec_v2(&TemplateOptions {
+            text_source: TemplateTextSource::Custom,
+            custom_text: "u\u{308}ber e\u{301}lèves".into(),
+            ..TemplateOptions::default()
+        });
+        assert_eq!(spec.blocks[0].text, "über élèves");
+    }
+
+    #[test]
+    fn winansi_maps_western_european_text_to_cp1252_bytes() {
+        for (ch, byte) in [
+            ('ä', 0xe4),
+            ('ö', 0xf6),
+            ('ü', 0xfc),
+            ('Ä', 0xc4),
+            ('Ö', 0xd6),
+            ('Ü', 0xdc),
+            ('ß', 0xdf),
+            ('à', 0xe0),
+            ('â', 0xe2),
+            ('ç', 0xe7),
+            ('é', 0xe9),
+            ('è', 0xe8),
+            ('ê', 0xea),
+            ('ë', 0xeb),
+            ('î', 0xee),
+            ('ï', 0xef),
+            ('ô', 0xf4),
+            ('ù', 0xf9),
+            ('û', 0xfb),
+            ('ÿ', 0xff),
+            ('œ', 0x9c),
+            ('æ', 0xe6),
+            ('Œ', 0x8c),
+            ('Ÿ', 0x9f),
+            ('—', 0x97),
+            ('€', 0x80),
+        ] {
+            assert_eq!(winansi_byte(ch), Some(byte), "{ch}");
+        }
+        assert_eq!(pdf_escape("äéœçß"), "\\344\\351\\234\\347\\337");
+        assert_eq!(pdf_escape("u\u{308}"), "\\374");
+    }
+
+    #[test]
+    fn winansi_fallback_is_limited_to_uncoverable_characters() {
+        assert_eq!(pdf_escape("łřğαж"), "?????");
+        assert_eq!(pdf_escape("ok (x) \\ —"), "ok \\(x\\) \\\\ \\227");
+    }
+
+    #[test]
+    fn print_width_treats_unicode_uppercase_and_ligatures_sensibly() {
+        assert_eq!(char_print_width('Ä'), char_print_width('A'));
+        assert_eq!(char_print_width('É'), char_print_width('E'));
+        assert_eq!(char_print_width('ï'), char_print_width('i'));
+        assert_eq!(char_print_width('œ'), char_print_width('w'));
     }
 
     #[test]

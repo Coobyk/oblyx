@@ -19,9 +19,65 @@ fn advance(ch: char, xh: f32) -> f32 {
     match ch {
         'i' | 'l' | 'j' | '.' | ',' | '\'' | ':' | ';' | '!' => xh * 0.42,
         'm' | 'w' | 'M' | 'W' => xh * 1.0,
-        c if c.is_ascii_uppercase() || c.is_ascii_digit() => xh * 0.78,
+        c if c.is_uppercase() || c.is_numeric() => xh * 0.78,
         _ => xh * 0.68,
     }
+}
+
+fn parse_pdf_literal_strings(pdf: &[u8]) -> Vec<Vec<u8>> {
+    let mut strings = Vec::new();
+    let mut i = 0;
+    while i < pdf.len() {
+        if pdf[i] != b'(' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let mut depth = 1usize;
+        let mut current = Vec::new();
+        while i < pdf.len() && depth > 0 {
+            match pdf[i] {
+                b'\\' if i + 1 < pdf.len() => {
+                    i += 1;
+                    let escaped = pdf[i];
+                    if (b'0'..=b'7').contains(&escaped) {
+                        let mut value = u16::from(escaped - b'0');
+                        let mut digits = 1;
+                        while digits < 3 && i + 1 < pdf.len() && (b'0'..=b'7').contains(&pdf[i + 1])
+                        {
+                            i += 1;
+                            value = value * 8 + u16::from(pdf[i] - b'0');
+                            digits += 1;
+                        }
+                        current.push(value as u8);
+                    } else {
+                        current.push(match escaped {
+                            b'n' => b'\n',
+                            b'r' => b'\r',
+                            b't' => b'\t',
+                            b'b' => 0x08,
+                            b'f' => 0x0c,
+                            other => other,
+                        });
+                    }
+                }
+                b'(' => {
+                    depth += 1;
+                    current.push(pdf[i]);
+                }
+                b')' => {
+                    depth -= 1;
+                    if depth > 0 {
+                        current.push(pdf[i]);
+                    }
+                }
+                byte => current.push(byte),
+            }
+            i += 1;
+        }
+        strings.push(current);
+    }
+    strings
 }
 
 /// Draw deterministic natural-ish prose ink: one continuous squiggle per word,
@@ -43,7 +99,7 @@ fn write_prose_line(
         let mut pen = x;
         for ch in word.chars() {
             let adv = advance(ch, xh);
-            let high = if ch.is_ascii_uppercase() || ch.is_ascii_digit() || "bdfhklt".contains(ch) {
+            let high = if ch.is_uppercase() || ch.is_numeric() || "bdfhklt".contains(ch) {
                 -xh * 1.22
             } else if matches!(ch, '.' | ',' | '\'' | ':' | ';' | '!') {
                 -xh * 0.28
@@ -160,6 +216,58 @@ fn template_pdf_api_returns_v2_pdf_and_spec_json() -> Result<()> {
 }
 
 #[test]
+fn custom_template_pdf_encodes_cp1252_and_preserves_unicode_spec() -> Result<()> {
+    let text = "ä ö ü Ä Ö Ü ß à â ç é è ê ë î ï ô ù û ü ÿ œ æ — français";
+    let options = serde_json::json!({
+        "pages": 1,
+        "text_source": "custom",
+        "custom_text": text,
+    });
+    let (pdf, spec_json) = template_pdf(&options.to_string())?;
+    let spec: TemplateSpec = serde_json::from_str(&spec_json)?;
+    assert_eq!(spec.blocks[0].text, text);
+    assert!(
+        spec_json.contains(text),
+        "spec JSON lost exact Unicode text"
+    );
+    assert_eq!(spec.blocks[0].printed_lines.join(" "), text);
+
+    let pdf_text = String::from_utf8_lossy(&pdf);
+    let literals = parse_pdf_literal_strings(&pdf);
+    assert!(pdf_text.contains("/WinAnsiEncoding"));
+    for (ch, byte) in [
+        ('ä', 0xe4u8),
+        ('ö', 0xf6),
+        ('ü', 0xfc),
+        ('Ä', 0xc4),
+        ('Ö', 0xd6),
+        ('Ü', 0xdc),
+        ('ß', 0xdf),
+        ('ç', 0xe7),
+        ('é', 0xe9),
+        ('à', 0xe0),
+        ('œ', 0x9c),
+        ('æ', 0xe6),
+        ('—', 0x97),
+    ] {
+        let escape = format!("\\{byte:03o}");
+        assert!(
+            pdf_text.contains(&escape),
+            "PDF is missing cp1252 escape {escape} for {ch}"
+        );
+        assert!(
+            literals.iter().any(|literal| literal.contains(&byte)),
+            "parsed PDF literal is missing cp1252 byte 0x{byte:02x} for {ch}"
+        );
+    }
+    assert!(
+        !pdf.windows(2).any(|w| w == "ä".as_bytes()),
+        "PDF contains raw UTF-8 instead of a WinAnsi-encoded literal"
+    );
+    Ok(())
+}
+
+#[test]
 fn freeform_notebook_end_to_end_extract_segment_compile_and_synthesize() -> Result<()> {
     let (pages, transcripts) = prose_pages();
     let doc = Document::empty();
@@ -243,6 +351,87 @@ fn freeform_notebook_end_to_end_extract_segment_compile_and_synthesize() -> Resu
     assert!(svg.contains("<svg"));
     assert!(svg.contains("<path"));
     assert_eq!(preview["missing"], serde_json::json!([]));
+    Ok(())
+}
+
+#[test]
+fn accented_freeform_end_to_end_extract_compile_and_synthesize() -> Result<()> {
+    let transcripts = vec![
+        "aüöß schöne Grüße Äpfel".to_string(),
+        "français élève à cœur".to_string(),
+    ];
+    let nfd_transcripts = vec![
+        "au\u{308}o\u{308}ß scho\u{308}ne Gru\u{308}ße A\u{308}pfel".to_string(),
+        "franc\u{327}ais e\u{301}le\u{300}ve a\u{300} cœur".to_string(),
+    ];
+    let mut page = Page {
+        uuid: "accented".into(),
+        items: Vec::new(),
+        width: 612.0,
+        height: 792.0,
+    };
+    write_prose_line(&mut page.items, 76.0, 180.0, 0.0, 13.0, &transcripts[0]);
+    write_prose_line(&mut page.items, 76.0, 236.0, 0.008, 13.0, &transcripts[1]);
+
+    let doc = Document::empty();
+    let extraction_json = extract_json("", &doc, std::slice::from_ref(&page))?;
+    let mut extraction: ExtractionResult = serde_json::from_str(&extraction_json)?;
+    assert_eq!(
+        extraction.lines.len(),
+        transcripts.len(),
+        "{extraction_json}"
+    );
+    segment_extracted_lines(&mut extraction, &nfd_transcripts)?;
+    for (line, transcript) in extraction.lines.iter().zip(&transcripts) {
+        assert_eq!(
+            line.transcript,
+            transcript.as_str(),
+            "NFD transcript was not composed"
+        );
+        assert_eq!(
+            line.segments.as_ref().map(Vec::len),
+            Some(transcript.chars().count()),
+            "Unicode scalar segmentation mismatch for {transcript}"
+        );
+        assert_eq!(
+            line.segments
+                .as_ref()
+                .into_iter()
+                .flatten()
+                .map(|s| s.ch.as_str())
+                .collect::<String>(),
+            transcript.as_str()
+        );
+    }
+
+    let profile_json = compile_profile(&serde_json::to_string(&extraction)?)?;
+    let profile: Profile = serde_json::from_str(&profile_json)?;
+    for ch in "üößçéàœÄ".chars() {
+        assert!(
+            profile.glyphs.iter().any(|g| g.ch == ch.to_string()),
+            "missing accented glyph {ch}"
+        );
+    }
+    for word in ["schöne", "français", "élève", "cœur"] {
+        assert!(
+            profile.words.iter().any(|w| w.word == word),
+            "missing harvested word {word}"
+        );
+    }
+
+    let params = SynthParams {
+        seed: 23,
+        jitter: 0.2,
+        ..SynthParams::default()
+    };
+    let output = synthesize("üößçéàœÄ", &profile, &params);
+    assert!(output.missing.is_empty(), "missing: {:?}", output.missing);
+    let nfd_output = synthesize("u\u{308}o\u{308} scho\u{308}ne", &profile, &params);
+    assert!(
+        nfd_output.missing.is_empty(),
+        "NFD input should compose to harvested NFC glyphs: {:?}",
+        nfd_output.missing
+    );
     Ok(())
 }
 

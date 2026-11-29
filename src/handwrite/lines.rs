@@ -1001,7 +1001,7 @@ mod tests {
                 'm' | 'w' => xh * 1.0,
                 _ => xh * 0.68,
             };
-            let high = if ch.is_ascii_uppercase() || "bdfhklt".contains(ch) {
+            let high = if ch.is_uppercase() || "bdfhklt".contains(ch) {
                 -xh * 1.25
             } else {
                 -xh * 0.78

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::handwrite::extract::{ExtractedLine, ExtractionResult, Segment};
 use crate::handwrite::segment::words_for_prompt;
+use crate::handwrite::text::is_lowercase_word;
 
 /// User-adjusted extractor output. It intentionally has the same JSON shape
 /// as [`ExtractionResult`]; the editor changes boundary x positions, line
@@ -55,7 +56,7 @@ pub struct NormalizedStroke {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WordFragment {
-    /// Lowercase ASCII word key.
+    /// Lowercase alphabetic word key.
     pub word: String,
     #[serde(default)]
     pub strokes: Vec<NormalizedStroke>,
@@ -497,10 +498,7 @@ pub fn compile_adjusted(adjusted: &AdjustedExtraction, id: &str) -> Result<Profi
         for word in word_spans {
             if word.char_end <= word.char_start
                 || word.char_end > segments.len()
-                || !word
-                    .word
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() && c.is_ascii_alphabetic())
+                || !is_lowercase_word(&word.word)
                 || words.contains_key(&word.word)
             {
                 continue;

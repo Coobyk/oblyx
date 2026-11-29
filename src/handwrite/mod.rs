@@ -14,6 +14,7 @@ pub mod profile;
 pub mod segment;
 pub mod synth;
 pub mod template;
+mod text;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
