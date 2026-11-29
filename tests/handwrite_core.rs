@@ -1,8 +1,8 @@
 use anyhow::Result;
 use oblyx::doc::{Document, Item, Page, Stroke};
 use oblyx::handwrite::{
-    ExtractionResult, Profile, SynthParams, compile_profile, extract_json, preview_svg, synthesize,
-    template_pdf, template_spec_v1,
+    ExtractionResult, Profile, SynthParams, TemplateSpec, compile_profile, extract_json,
+    preview_svg, segment_line_json, synthesize, template_pdf,
 };
 
 fn ink(points: Vec<[f32; 2]>, width: f32) -> Item {
@@ -15,107 +15,197 @@ fn ink(points: Vec<[f32; 2]>, width: f32) -> Item {
     })
 }
 
-fn fake_weight(ch: char) -> f32 {
+fn advance(ch: char, xh: f32) -> f32 {
     match ch {
-        ' ' => 1.55,
-        'i' | 'l' | 'j' | '.' | ',' | '\'' | ':' | ';' | '!' => 0.7,
-        'm' | 'w' | 'M' | 'W' => 1.3,
-        c if c.is_ascii_uppercase() || c.is_ascii_digit() => 1.15,
-        _ => 1.0,
+        'i' | 'l' | 'j' | '.' | ',' | '\'' | ':' | ';' | '!' => xh * 0.42,
+        'm' | 'w' | 'M' | 'W' => xh * 1.0,
+        c if c.is_ascii_uppercase() || c.is_ascii_digit() => xh * 0.78,
+        _ => xh * 0.68,
     }
 }
 
-/// Draw deterministic fake handwriting exactly inside the template geometry.
-/// The squiggles are deliberately simple, but every prompted non-space char
-/// gets ink; i/j receive delayed dots and t receives a delayed cross.
-fn fake_filled_pages(spec: &oblyx::handwrite::TemplateSpec) -> Vec<Page> {
-    let page_count = spec.lines.iter().map(|l| l.page).max().unwrap_or(0);
-    let mut pages: Vec<Page> = (1..=page_count)
+/// Draw deterministic natural-ish prose ink: one continuous squiggle per word,
+/// plus delayed i/j dots and t crosses. Every non-space character touches or
+/// crosses the fitted baseline often enough to exercise template-independent
+/// line detection without depending on printed geometry.
+fn write_prose_line(
+    items: &mut Vec<Item>,
+    x0: f32,
+    baseline: f32,
+    slope: f32,
+    xh: f32,
+    text: &str,
+) {
+    let y = |x: f32, rel: f32| baseline + slope * x + rel;
+    let mut x = x0;
+    for word in text.split_whitespace() {
+        let mut pts = vec![[x, y(x, 0.0)]];
+        let mut pen = x;
+        for ch in word.chars() {
+            let adv = advance(ch, xh);
+            let high = if ch.is_ascii_uppercase() || ch.is_ascii_digit() || "bdfhklt".contains(ch) {
+                -xh * 1.22
+            } else if matches!(ch, '.' | ',' | '\'' | ':' | ';' | '!') {
+                -xh * 0.28
+            } else {
+                -xh * 0.78
+            };
+            pts.push([pen + adv * 0.2, y(pen + adv * 0.2, high * 0.72)]);
+            pts.push([pen + adv * 0.45, y(pen + adv * 0.45, high)]);
+            pts.push([pen + adv * 0.62, y(pen + adv * 0.62, -xh * 0.2)]);
+            if "gjpqy".contains(ch) {
+                pts.push([pen + adv * 0.76, y(pen + adv * 0.76, xh * 0.52)]);
+                pts.push([pen + adv * 0.92, y(pen + adv * 0.92, -xh * 0.1)]);
+            }
+            pen += adv;
+            pts.push([pen, y(pen, 0.0)]);
+            if matches!(ch, 'i' | 'j') {
+                items.push(ink(
+                    vec![
+                        [pen - adv * 0.44, y(pen - adv * 0.44, -xh * 1.27)],
+                        [pen - adv * 0.38, y(pen - adv * 0.38, -xh * 1.25)],
+                    ],
+                    1.45,
+                ));
+            }
+            if ch == 't' {
+                items.push(ink(
+                    vec![
+                        [pen - adv * 0.72, y(pen - adv * 0.72, -xh * 0.82)],
+                        [pen - adv * 0.16, y(pen - adv * 0.16, -xh * 0.84)],
+                    ],
+                    1.35,
+                ));
+            }
+        }
+        items.push(ink(pts, 1.9));
+        x = pen + xh * 0.62;
+    }
+}
+
+fn prose_pages() -> (Vec<Page>, Vec<String>) {
+    let transcripts = vec![
+        "the quick brown fox jumps over".to_string(),
+        "a lazy dog near the riverbank".to_string(),
+        "Pack my box with five dozen".to_string(),
+        "liquor jugs on Tuesday, June 12.".to_string(),
+    ];
+    let specs = [
+        (1usize, 180.0, 0.0, transcripts[0].as_str()),
+        (1, 224.0, 0.012, transcripts[1].as_str()),
+        (2, 170.0, -0.01, transcripts[2].as_str()),
+        (2, 218.0, 0.0, transcripts[3].as_str()),
+    ];
+    let mut pages: Vec<Page> = (1..=2)
         .map(|n| Page {
             uuid: format!("fake-{n}"),
             items: Vec::new(),
-            width: spec.page_width,
-            height: spec.page_height,
+            width: 612.0,
+            height: 792.0,
         })
         .collect();
-
-    for line in &spec.lines {
-        let total_weight: f32 = line.prompt.chars().map(fake_weight).sum();
-        let usable = (line.x1 - line.x0 - 20.0).max(1.0);
-        let unit = usable / total_weight.max(1.0);
-        let mut x = line.x0 + 10.0;
-        let page = &mut pages[(line.page - 1) as usize];
-        for ch in line.prompt.chars() {
-            let w = unit * fake_weight(ch);
-            if ch.is_whitespace() {
-                x += w;
-                continue;
-            }
-            let phase = (ch as u32 % 5) as f32 * 0.04;
-            let xh = line.x_height;
-            let y = line.baseline;
-            page.items.push(ink(
-                vec![
-                    [x + w * 0.08, y],
-                    [x + w * 0.24, y - xh * (0.52 + phase)],
-                    [x + w * 0.43, y - xh * 0.16],
-                    [x + w * 0.66, y - xh * (0.72 - phase)],
-                    [x + w * 0.88, y - xh * 0.08],
-                ],
-                1.9,
-            ));
-            if matches!(ch, 'i' | 'j') {
-                let cx = x + w * 0.46;
-                page.items
-                    .push(ink(vec![[cx, y - xh - 4.8], [cx + 0.8, y - xh - 4.2]], 1.5));
-            }
-            if ch == 't' {
-                let cy = y - xh * 0.86;
-                page.items
-                    .push(ink(vec![[x + w * 0.12, cy], [x + w * 0.82, cy - 0.3]], 1.4));
-            }
-            x += w;
-        }
+    for (page_no, baseline, slope, text) in specs {
+        write_prose_line(
+            &mut pages[page_no - 1].items,
+            76.0,
+            baseline,
+            slope,
+            13.0,
+            text,
+        );
     }
-    pages
+    (pages, transcripts)
+}
+
+fn segment_extracted_lines(
+    extraction: &mut ExtractionResult,
+    transcripts: &[String],
+) -> Result<()> {
+    assert_eq!(extraction.lines.len(), transcripts.len());
+    let mut segmented = Vec::new();
+    for (line, transcript) in extraction.lines.iter().zip(transcripts) {
+        let request = serde_json::json!({"line": line, "transcript": transcript});
+        let json = segment_line_json(&request.to_string())?;
+        segmented.push(serde_json::from_str(&json)?);
+    }
+    extraction.lines = segmented;
+    Ok(())
+}
+
+fn compile_fake_profile() -> Result<(String, Profile)> {
+    let (pages, transcripts) = prose_pages();
+    let doc = Document::empty();
+    let extraction_json = extract_json("", &doc, &pages)?;
+    let mut extraction: ExtractionResult = serde_json::from_str(&extraction_json)?;
+    segment_extracted_lines(&mut extraction, &transcripts)?;
+    let adjusted_json = serde_json::to_string(&extraction)?;
+    let profile_json = compile_profile(&adjusted_json)?;
+    let profile: Profile = serde_json::from_str(&profile_json)?;
+    Ok((profile_json, profile))
 }
 
 #[test]
-fn template_pdf_api_returns_pdf_and_spec_json() -> Result<()> {
-    let (pdf, spec_json) = template_pdf()?;
+fn template_pdf_api_returns_v2_pdf_and_spec_json() -> Result<()> {
+    let (pdf, spec_json) = template_pdf("")?;
     assert!(pdf.starts_with(b"%PDF-"));
-    let spec: oblyx::handwrite::TemplateSpec = serde_json::from_str(&spec_json)?;
-    assert_eq!(spec, template_spec_v1());
+    let pdf_text = String::from_utf8_lossy(&pdf);
+    assert!(pdf_text.contains("/MediaBox [0 0 612 792]"));
+    let spec: TemplateSpec = serde_json::from_str(&spec_json)?;
+    assert_eq!(spec.version, 2);
+    assert_eq!(spec.blocks.len(), spec.pages.len());
+    assert!(!spec.blocks.is_empty());
+    assert!(spec.instruction.contains("Copy each paragraph naturally"));
+    assert!(spec.blocks.iter().all(|b| !b.text.is_empty()));
     Ok(())
 }
 
 #[test]
-fn fake_notebook_end_to_end_extract_compile_and_synthesize() -> Result<()> {
-    let spec = template_spec_v1();
-    let spec_json = serde_json::to_string(&spec)?;
-    let pages = fake_filled_pages(&spec);
+fn freeform_notebook_end_to_end_extract_segment_compile_and_synthesize() -> Result<()> {
+    let (pages, transcripts) = prose_pages();
     let doc = Document::empty();
-
-    let extraction_json = extract_json(&spec_json, &doc, &pages)?;
-    let extraction: ExtractionResult = serde_json::from_str(&extraction_json)?;
-    assert_eq!(extraction.lines.len(), spec.lines.len());
-    assert!(
-        extraction.lines.iter().all(|line| !line.strokes.is_empty()),
-        "every fake-written template line should receive ink"
+    let extraction_json = extract_json("", &doc, &pages)?;
+    let mut extraction: ExtractionResult = serde_json::from_str(&extraction_json)?;
+    assert_eq!(extraction.version, 2);
+    assert_eq!(
+        extraction.lines.len(),
+        transcripts.len(),
+        "{extraction_json}"
     );
-    let first = &extraction.lines[0];
-    assert_eq!(first.segments.len(), first.prompt.chars().count());
-    assert!(first.words.iter().any(|w| w.word == "the"));
+    assert!(extraction.lines.iter().all(|line| line.segments.is_none()));
     assert!(
         extraction
             .lines
             .iter()
-            .flat_map(|l| &l.segments)
+            .all(|line| line.transcript.is_empty())
+    );
+    assert!(extraction.lines.iter().any(|line| line.slope.abs() > 0.004));
+    assert!(
+        extraction
+            .lines
+            .iter()
+            .all(|line| line.x_height.is_finite() && line.x_height > 3.0)
+    );
+
+    segment_extracted_lines(&mut extraction, &transcripts)?;
+    for (line, transcript) in extraction.lines.iter().zip(&transcripts) {
+        assert_eq!(line.transcript, *transcript);
+        assert_eq!(
+            line.segments.as_ref().map(Vec::len),
+            Some(transcript.chars().count())
+        );
+        assert!(!line.words.is_empty());
+    }
+    assert!(
+        extraction
+            .lines
+            .iter()
+            .flat_map(|l| l.segments.as_ref().into_iter().flatten())
             .any(|s| !s.extra_strokes.is_empty()),
         "i-dots or t-crosses should be classified as delayed ink"
     );
 
-    let profile_json = compile_profile(&extraction_json)?;
+    let adjusted_json = serde_json::to_string(&extraction)?;
+    let profile_json = compile_profile(&adjusted_json)?;
     let profile: Profile = serde_json::from_str(&profile_json)?;
     assert!(profile.id.starts_with("oblyxfont-v1-"));
     for ch in "thequickbrownfox".chars() {
@@ -128,7 +218,7 @@ fn fake_notebook_end_to_end_extract_compile_and_synthesize() -> Result<()> {
     assert!(profile.metrics.mean_x_height > 0.0);
     assert!(profile.metrics.pen_width.mean > 0.0);
 
-    let text = "the quick brown fox jumps over the lazy dog";
+    let text = "the quick brown fox jumps over a lazy dog";
     let params = SynthParams {
         seed: 19,
         jitter: 0.2,
@@ -157,14 +247,72 @@ fn fake_notebook_end_to_end_extract_compile_and_synthesize() -> Result<()> {
 }
 
 #[test]
-fn synthesis_reports_missing_without_losing_other_ink() -> Result<()> {
-    let spec = template_spec_v1();
-    let spec_json = serde_json::to_string(&spec)?;
-    let pages = fake_filled_pages(&spec);
+fn spec_prefills_page_block_transcripts_without_segmenting() -> Result<()> {
+    let options = serde_json::json!({"pages": 1, "seed": serde_json::Value::Null});
+    let (_pdf, spec_json) = template_pdf(&options.to_string())?;
+    let spec: TemplateSpec = serde_json::from_str(&spec_json)?;
+    let words: Vec<&str> = spec.blocks[0].text.split_whitespace().collect();
+    let mut page = Page {
+        uuid: "spec-page".into(),
+        items: Vec::new(),
+        width: 612.0,
+        height: 792.0,
+    };
+    write_prose_line(
+        &mut page.items,
+        72.0,
+        180.0,
+        0.0,
+        13.0,
+        &words[..8].join(" "),
+    );
+    write_prose_line(
+        &mut page.items,
+        72.0,
+        224.0,
+        0.0,
+        13.0,
+        &words[8..16].join(" "),
+    );
+    write_prose_line(
+        &mut page.items,
+        72.0,
+        270.0,
+        0.0,
+        13.0,
+        &words[16..24].join(" "),
+    );
     let doc = Document::empty();
-    let extraction_json = extract_json(&spec_json, &doc, &pages)?;
-    let profile_json = compile_profile(&extraction_json)?;
-    let profile: Profile = serde_json::from_str(&profile_json)?;
+    let extraction_json = extract_json(&spec_json, &doc, &[page])?;
+    let extraction: ExtractionResult = serde_json::from_str(&extraction_json)?;
+    assert_eq!(extraction.template_id, spec.id);
+    assert_eq!(extraction.lines.len(), 3, "{extraction_json}");
+    let joined = extraction
+        .lines
+        .iter()
+        .map(|l| l.transcript.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(joined, spec.blocks[0].text);
+    assert!(extraction.lines.iter().all(|l| l.segments.is_none()));
+    Ok(())
+}
+
+#[test]
+fn compile_requires_segments_once_transcript_exists() -> Result<()> {
+    let (pages, _transcripts) = prose_pages();
+    let doc = Document::empty();
+    let extraction_json = extract_json("", &doc, &pages)?;
+    let mut extraction: ExtractionResult = serde_json::from_str(&extraction_json)?;
+    extraction.lines[0].transcript = "unsegmented".into();
+    let err = compile_profile(&serde_json::to_string(&extraction)?).unwrap_err();
+    assert!(err.to_string().contains("no segments"), "{err:#}");
+    Ok(())
+}
+
+#[test]
+fn synthesis_reports_missing_without_losing_other_ink() -> Result<()> {
+    let (_profile_json, profile) = compile_fake_profile()?;
     let output = synthesize("the \u{2665} quick", &profile, &SynthParams::default());
     assert_eq!(output.missing, vec!["\u{2665}"]);
     assert!(output.pages.iter().flat_map(|p| &p.items).count() > 3);

@@ -1,99 +1,24 @@
 import {
   buildAdjustedExtraction,
+  buildWireLine,
   createAdjustedExtraction,
   normalizeExtraction,
   normalizeSpec,
+  normalizeTemplateOptions,
   numberOr,
   parseJsonValue,
+  proposeSegmentsForTranscript,
   toSynthParams,
+  wordSpansFor,
 } from "./hwmodel.js"
 
-const templatePrompts = [
-  ["the quick brown fox jumps", "sentence"],
-  ["over the lazy dog", "sentence"],
-  ["abcdefghijklmnopqrstuvwxyz", "letters"],
-  ["ABCDEFGHIJKLMNOPQRSTUVWXYZ", "letters"],
-  ["0123456789", "digits"],
-  ["Pack my box with five dozen", "sentence"],
-  ["liquor jugs; bright vixens", "symbols"],
-  ["Sphinx of black quartz, judge", "symbols"],
-  ["it's a semi-realistic test!", "symbols"],
+const naturalParagraphs = [
+  "On quiet mornings I write the quick brown fox story in a small notebook, letting every letter keep its ordinary shape. Pack my box with five dozen liquor jugs before we leave.",
+  "Mara counts 0123456789 steps beside the river, then sketches bright vixens, lazy dogs, and a zigzag path through the grass. She never tries to make the page look perfect.",
+  "Before breakfast we judge whether the parchment feels smooth enough for ink. A few odd marks, commas, questions, and apostrophes belong in ordinary notes too.",
+  "The expedition journal mentions quartz, black sphinxes, velvet jackets, and six dozen careful measurements. Later, somebody adds a hurried exclamation in the margin!",
+  "When the rain stops, Felix copies a practical recipe: whisk eggs, measure flour, add lemon zest, and share the warm cake with neighbors. Numbers and capitals appear naturally.",
 ]
-
-export function createMockTemplateSpec() {
-  return normalizeSpec({
-    version: 1,
-    id: "oblyx-handwriting-calibration-v1",
-    page_width: 612,
-    page_height: 792,
-    lines: templatePrompts.map(([prompt, kind], index) => {
-      const baseline = 690 - index * 72
-      return {
-        id: `l${String(index + 1).padStart(2, "0")}`,
-        page: 1,
-        x0: 54,
-        x1: 558,
-        baseline,
-        x_height: 10,
-        ascender: 18,
-        descender: 7,
-        prompt,
-        kind,
-      }
-    }),
-  })
-}
-
-function pdfEscape(text) {
-  return text.replaceAll("\\", "\\\\").replaceAll("(", "\\(").replaceAll(")", "\\)")
-}
-
-// A small single-page placeholder PDF. It is intentionally simple, but valid:
-// enough for the mock workflow and harmless to replace with the Rust output.
-export function buildMockTemplatePdf(spec) {
-  const commands = ["0.72 w", "0 0 0 rg", "BT /F1 15 Tf 54 752 Td (oblyx handwriting calibration) Tj ET"]
-  for (const line of spec.lines) {
-    const prompt = pdfEscape(line.prompt)
-    const xHeightY = line.baseline + line.x_height
-    const ascenderY = line.baseline + line.ascender
-    const descenderY = line.baseline - line.descender
-    commands.push(
-      "0.82 0.84 0.88 RG",
-      `1 w ${line.x0} ${ascenderY} m ${line.x1} ${ascenderY} l S`,
-      "0.55 0.58 0.64 RG",
-      `0.7 w ${line.x0} ${xHeightY} m ${line.x1} ${xHeightY} l S`,
-      "0.25 0.28 0.34 RG",
-      `1.2 w ${line.x0} ${line.baseline} m ${line.x1} ${line.baseline} l S`,
-      "0.82 0.84 0.88 RG",
-      `0.7 w ${line.x0} ${descenderY} m ${line.x1} ${descenderY} l S`,
-      "0.45 0.47 0.52 rg",
-      `BT /F1 8 Tf ${line.x0} ${line.baseline - 20} Td (${prompt}) Tj ET`,
-    )
-  }
-  commands.push(
-    "0.45 0.47 0.52 rg",
-    "BT /F1 8 Tf 54 42 Td (Write the prompt text in cursive on each baseline, then export the notebook.) Tj ET",
-  )
-  const stream = commands.join("\n")
-  const objects = [
-    "<< /Type /Catalog /Pages 2 0 R >>",
-    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${spec.page_width} ${spec.page_height}] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>`,
-    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
-    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-  ]
-  let pdf = "%PDF-1.4\n"
-  const offsets = [0]
-  objects.forEach((object, index) => {
-    offsets.push(pdf.length)
-    pdf += `${index + 1} 0 obj\n${object}\nendobj\n`
-  })
-  const xref = pdf.length
-  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
-  for (const offset of offsets.slice(1)) pdf += `${String(offset).padStart(10, "0")} 00000 n \n`
-  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
-  return new TextEncoder().encode(pdf).buffer
-}
 
 function noise(seed, index) {
   const x = Math.sin(seed * 12.9898 + index * 78.233) * 43758.5453
@@ -108,6 +33,161 @@ function hashText(text) {
 
 function round2(value) {
   return Math.round(value * 100) / 100
+}
+
+function shuffleCopy(values) {
+  const copy = [...values]
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1))
+    ;[copy[i], copy[j]] = [copy[j], copy[i]]
+  }
+  return copy
+}
+
+function chunkLongParagraph(text, maxLength = 270) {
+  const words = text.split(/\s+/).filter(Boolean)
+  const chunks = []
+  let current = ""
+  for (const word of words) {
+    if (current && current.length + word.length + 1 > maxLength) {
+      chunks.push(current)
+      current = word
+    } else {
+      current = current ? `${current} ${word}` : word
+    }
+  }
+  if (current) chunks.push(current)
+  return chunks
+}
+
+function customParagraphs(text) {
+  const blankSplit = String(text ?? "").split(/\n\s*\n/).map((part) => part.trim()).filter(Boolean)
+  const parts = blankSplit.length ? blankSplit : [String(text ?? "").trim()].filter(Boolean)
+  return parts.flatMap((part) => part.length > 320 ? chunkLongParagraph(part) : [part]).slice(0, 8)
+}
+
+export function createMockTemplateSpec(rawOptions = {}) {
+  const options = normalizeTemplateOptions(rawOptions)
+  const custom = options.text_source === "custom" ? customParagraphs(options.custom_text) : []
+  const texts = custom.length ? custom : naturalParagraphs.slice(0, options.pages)
+  const marginX = 54
+  const width = 612 - marginX * 2
+  const blocks = texts.map((text, index) => {
+    const printedLines = wrapText(text, 88).slice(0, 5)
+    return {
+      id: `p${index + 1}-block`,
+      page: index + 1,
+      text,
+      corpus_index: index,
+      x: marginX,
+      y: 52,
+      width,
+      height: printedLines.length * 11 + 5,
+      printed_lines: printedLines,
+    }
+  })
+  return normalizeSpec({
+    version: 2,
+    id: "natural-capture-v2",
+    page_width: 612,
+    page_height: 792,
+    options,
+    blocks,
+    instruction: "Copy each paragraph naturally below it, in your normal handwriting — don't try to be neat.",
+  })
+}
+
+function pdfEscape(text) {
+  return String(text)
+    .replace(/[^\x20-\x7E]/g, "?")
+    .replaceAll("\\", "\\\\")
+    .replaceAll("(", "\\(")
+    .replaceAll(")", "\\)")
+}
+
+function wrapText(text, maxChars) {
+  const words = String(text ?? "").split(/\s+/).filter(Boolean)
+  const lines = []
+  let current = ""
+  for (const word of words) {
+    if (current && current.length + word.length + 1 > maxChars) {
+      lines.push(current)
+      current = word
+    } else {
+      current = current ? `${current} ${word}` : word
+    }
+  }
+  if (current) lines.push(current)
+  return lines
+}
+
+function templatePageCommands(spec, paragraph) {
+  const width = spec.page_width
+  const height = spec.page_height
+  const py = (yDown) => round2(height - yDown)
+  const commands = [
+    "0 0 0 rg",
+    `BT /F1 15 Tf 48 ${py(34)} Td (oblyx natural handwriting copy sheet) Tj ET`,
+    "0.42 0.45 0.52 rg",
+    `BT /F1 8 Tf 48 ${py(49)} Td (Copy this paragraph below in your normal handwriting. Do not try to be neat.) Tj ET`,
+  ]
+
+  const printed = paragraph.printed_lines.length ? paragraph.printed_lines : wrapText(paragraph.text, 88).slice(0, 5)
+  printed.forEach((line, index) => {
+    commands.push(`BT /F1 8.5 Tf ${paragraph.x} ${py(paragraph.y + 12 + index * 11)} Td (${pdfEscape(line)}) Tj ET`)
+  })
+
+  const spacing = spec.paper.spacing_pt
+  const top = spec.paper.margin_top
+  const bottom = height - spec.paper.margin_bottom
+  commands.push("0.76 0.81 0.88 RG", "0.65 w")
+  for (let y = top; y <= bottom; y += spacing) {
+    commands.push(`40 ${py(y)} m ${width - 40} ${py(y)} l S`)
+  }
+  if (spec.paper.style === "grid") {
+    for (let x = 40; x <= width - 40; x += spacing) {
+      commands.push(`${x} ${py(top)} m ${x} ${py(bottom)} l S`)
+    }
+  }
+  commands.push(
+    "0.45 0.47 0.52 rg",
+    `BT /F1 8 Tf 48 ${py(height - 28)} Td (Write naturally anywhere below the paragraph, then export this notebook.) Tj ET`,
+  )
+  return commands.join("\n")
+}
+
+// A small multi-page placeholder PDF. It is intentionally simple, but valid:
+// enough for the mock workflow and harmless to replace with the Rust output.
+export function buildMockTemplatePdf(specInput) {
+  const spec = normalizeSpec(specInput)
+  const pages = spec.blocks
+  const fontObject = 3 + pages.length * 2
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    `<< /Type /Pages /Kids [${pages.map((_, index) => `${3 + index * 2} 0 R`).join(" ")}] /Count ${pages.length} >>`,
+  ]
+  pages.forEach((paragraph, index) => {
+    const pageObject = 3 + index * 2
+    const contentObject = pageObject + 1
+    const stream = templatePageCommands(spec, paragraph)
+    objects.push(
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${spec.page_width} ${spec.page_height}] /Resources << /Font << /F1 ${fontObject} 0 R >> >> /Contents ${contentObject} 0 R >>`,
+      `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+    )
+  })
+  objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+
+  let pdf = "%PDF-1.4\n"
+  const offsets = [0]
+  objects.forEach((object, index) => {
+    offsets.push(pdf.length)
+    pdf += `${index + 1} 0 obj\n${object}\nendobj\n`
+  })
+  const xref = pdf.length
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+  for (const offset of offsets.slice(1)) pdf += `${String(offset).padStart(10, "0")} 00000 n \n`
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
+  return new TextEncoder().encode(pdf).buffer
 }
 
 function charWidth(ch, seed) {
@@ -160,8 +240,14 @@ function bodyStroke(ch, x0, x1, seed) {
   const strokes = [{ points, width: round2(1.1 + noise(seed, 10) * 0.55) }]
   if (/[it]/.test(ch)) {
     const cx = x0 + width * (0.42 + noise(seed, 11) * 0.2)
-    if (ch === "i") strokes.push({ points: [[cx, 12.7], [cx + 0.4, 13.2]], width: 1.4 })
-    else strokes.push({ points: [[x0 + 1, 8.5], [x1 - 1, 8.9]], width: 1.15 })
+    if (ch === "i") {
+      // Real delayed dots drift sideways; avoid placing every mock dot exactly
+      // over its stem so boundary adjustment remains meaningful.
+      const dotOffset = (noise(seed, 12) - 0.5) * 3.2
+      strokes.push({ points: [[cx + dotOffset, 12.7], [cx + dotOffset + 0.4, 13.2]], width: 1.4 })
+    } else {
+      strokes.push({ points: [[x0 + 1, 8.5], [x1 - 1, 8.9]], width: 1.15 })
+    }
   }
   if (ch === "?" || ch === "!") {
     const cx = x0 + width * 0.45
@@ -170,90 +256,191 @@ function bodyStroke(ch, x0, x1, seed) {
   return strokes
 }
 
-function wordsForPrompt(prompt) {
-  const words = []
-  let start = -1
-  for (let i = 0; i <= prompt.length; i++) {
-    const end = i === prompt.length || prompt[i] === " "
-    if (!end && start < 0) start = i
-    if (end && start >= 0) {
-      words.push({ word: prompt.slice(start, i), char_start: start, char_end: i })
-      start = -1
-    }
-  }
-  return words
-}
-
-function makeMockLine(specLine, lineIndex) {
-  const prompt = specLine.prompt
-  const seed = hashText(`${specLine.id}:${prompt}`)
-  const widths = [...prompt].map((ch, index) => charWidth(ch, seed + index * 31))
-  const idealEdges = [0]
-  for (const width of widths) idealEdges.push(idealEdges[idealEdges.length - 1] + width)
-  const edges = [...idealEdges]
-  for (let i = 1; i < edges.length - 1; i++) {
-    const jitter = (noise(seed, i + 100) - 0.5) * 3.2
-    const low = edges[i - 1] + 3
-    const high = idealEdges[i + 1] - 3
-    edges[i] = Math.min(high, Math.max(low, idealEdges[i] + jitter))
-  }
-
+function inkStrokesForText(text, seed) {
   const strokes = []
-  const segments = []
-  let strokeCount = 0
-  for (let i = 0; i < prompt.length; i++) {
-    const ch = prompt[i]
-    const idealX0 = idealEdges[i]
-    const idealX1 = idealEdges[i + 1]
+  let cursor = 0
+  const chars = [...text]
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i]
+    const width = charWidth(ch, seed + i * 31)
+    const x0 = cursor
+    const x1 = cursor + width
     if (ch !== " ") {
-      const pieces = bodyStroke(ch, idealX0, idealX1, seed + i * 97)
-      for (const piece of pieces) {
-        strokes.push({
-          points: piece.points.map(([x, y]) => [
-            round2(x + (noise(seed + lineIndex, strokeCount + 200) - 0.5) * 0.35),
-            round2(y + (noise(seed + lineIndex, strokeCount + 300) - 0.5) * 0.45),
-          ]),
-          width: piece.width,
-        })
-        strokeCount++
-      }
-      const next = prompt[i + 1]
+      const pieces = bodyStroke(ch, x0, x1, seed + i * 97)
+      strokes.push(...pieces)
+      const next = chars[i + 1]
       if (next && next !== " ") {
+        const nextWidth = charWidth(next, seed + (i + 1) * 31)
         strokes.push({
           points: [
-            [round2(idealX1 - 1.5), round2(0.8 + noise(seed, i + 400))],
-            [round2((idealX1 + idealEdges[i + 2]) / 2), round2(-0.9 - noise(seed, i + 401))],
-            [round2(idealEdges[i + 2] + 1.3), round2(0.6 + noise(seed, i + 402))],
+            [round2(x1 - 1.5), round2(0.8 + noise(seed, i + 400))],
+            [round2(x1 + nextWidth / 2), round2(-0.9 - noise(seed, i + 401))],
+            [round2(x1 + nextWidth + 1.3), round2(0.6 + noise(seed, i + 402))],
           ],
           width: 1.05,
         })
-        strokeCount++
       }
     }
-    segments.push({
-      ch,
-      char_index: i,
-      x0: round2(edges[i]),
-      x1: round2(edges[i + 1]),
-      extra_strokes: [],
-    })
+    cursor = x1
+  }
+  return { strokes, width: cursor }
+}
+
+function wireInkLine({ lineId, page, text, transcript, x0, baseline, slope, xHeight, seed, canonicalStrokes, warnings = [] }) {
+  const generated = canonicalStrokes ? { strokes: canonicalStrokes } : inkStrokesForText(text, seed)
+  const strokes = generated.strokes.map((piece, strokeIndex) => {
+    const jittered = piece.points.map(([x, y]) => [
+      x + (noise(seed + strokeIndex, 200) - 0.5) * 0.35,
+      y + (noise(seed + strokeIndex, 300) - 0.5) * 0.45,
+    ])
+    return {
+      points: jittered.map(([x, y]) => [
+        round2(x0 + x),
+        round2(baseline - y + slope * x),
+      ]),
+      normalized: jittered.map(([x, y]) => [round2(x), round2(-y)]),
+      width: round2(piece.width),
+      normalized_width: round2(piece.width),
+    }
+  })
+
+  let minX = x0
+  let maxX = x0 + 120
+  let minY = baseline - xHeight * 2
+  let maxY = baseline + xHeight
+  for (const stroke of strokes) {
+    for (const [x, y] of stroke.points) {
+      minX = Math.min(minX, x)
+      maxX = Math.max(maxX, x)
+      minY = Math.min(minY, y)
+      maxY = Math.max(maxY, y)
+    }
   }
 
   return {
-    lineId: specLine.id,
-    page: specLine.page,
+    lineId,
+    page,
+    bbox: {
+      x0: round2(minX - 4),
+      y0: round2(minY - 4),
+      x1: round2(maxX + 4),
+      y1: round2(maxY + 4),
+    },
+    baseline: round2(baseline),
+    x_height: round2(xHeight),
+    slope: round2(slope),
     strokes,
-    segments,
-    words: wordsForPrompt(prompt),
-    warnings: lineIndex === 6 ? ["Mock warning: low confidence around punctuation."] : [],
+    transcript,
+    segments: null,
+    warnings,
   }
 }
 
-export function createMockExtraction(spec = createMockTemplateSpec()) {
-  return normalizeExtraction({
-    spec,
-    lines: spec.lines.map((line, index) => makeMockLine(line, index)),
+function splitWritingLines(text, maxChars = 36) {
+  return wrapText(text, maxChars)
+}
+
+function mockTemplateLines(spec) {
+  const lines = []
+  for (const paragraph of spec.blocks) {
+    const chunks = splitWritingLines(paragraph.text, 35)
+    const copyTop = paragraph.y + paragraph.height + 34
+    const copyBottom = spec.page_height - spec.paper.margin_bottom - 10
+    const usable = Math.max(3, Math.floor((copyBottom - copyTop - 24) / 39))
+    chunks.slice(0, usable).forEach((chunk, index) => {
+      const seed = hashText(`${paragraph.id}:${index}:${chunk}`)
+      const baseline = copyTop + 25 + index * 39 + (noise(seed, 21) - 0.5) * 4
+      lines.push(wireInkLine({
+        lineId: `p${paragraph.page}-l${String(index + 1).padStart(2, "0")}`,
+        page: paragraph.page,
+        text: chunk,
+        transcript: chunk,
+        x0: 43 + noise(seed, 22) * 15,
+        baseline,
+        slope: (noise(seed, 23) - 0.5) * 0.026,
+        xHeight: 8.4 + noise(seed, 24) * 1.6,
+        seed,
+        warnings: index === 2 && paragraph.page === 1 ? ["Mock warning: positional transcript prefill is approximate."] : [],
+      }))
+    })
+  }
+  return lines
+}
+
+function doodleCanonicalStrokes() {
+  return [
+    { points: [[4, 2], [34, 4], [36, -20], [8, -23], [4, 2]], width: 1.25 },
+    { points: [[44, -2], [78, -18], [91, 3], [65, 8], [44, -2]], width: 1.15 },
+    { points: [[96, -4], [124, -4], [116, 4], [124, -4], [116, -12]], width: 1.2 },
+    { points: [[15, -32], [18, -28], [24, -35], [31, -27]], width: 1.1 },
+  ]
+}
+
+function mockFreeformLines() {
+  const pages = [
+    [
+      "Ideas for Saturday market",
+      "lemons rye bread plum jam",
+      "ask Nina about the small labels",
+      "prices 3 5 8 cash or card",
+      "remember the blue cloth",
+    ],
+    [
+      "lecture notes",
+      "quartz crystals split light oddly",
+      "compare mass velocity and drag",
+      "question why the graph jumps",
+      "read pages 41 to 46 tonight",
+    ],
+  ]
+  const lines = []
+  pages.forEach((texts, pageIndex) => {
+    texts.forEach((text, index) => {
+      const seed = hashText(`freeform:${pageIndex + 1}:${index}:${text}`)
+      lines.push(wireInkLine({
+        lineId: `p${pageIndex + 1}-l${String(index + 1).padStart(2, "0")}`,
+        page: pageIndex + 1,
+        text,
+        transcript: "",
+        x0: 42 + noise(seed, 30) * 24,
+        baseline: 92 + index * 61 + (noise(seed, 31) - 0.5) * 7,
+        slope: (noise(seed, 32) - 0.5) * 0.04,
+        xHeight: 7.8 + noise(seed, 33) * 2.2,
+        seed,
+      }))
+    })
   })
+  const seed = hashText("freeform:doodle")
+  lines.splice(4, 0, wireInkLine({
+    lineId: "p1-l03a",
+    page: 1,
+    text: "",
+    transcript: "",
+    x0: 320,
+    baseline: 294,
+    slope: -0.01,
+    xHeight: 8.5,
+    seed,
+    canonicalStrokes: doodleCanonicalStrokes(),
+    warnings: ["Mock warning: this looks like a diagram rather than text; consider skipping it."],
+  }))
+  return lines.sort((a, b) => a.page - b.page || a.baseline - b.baseline)
+}
+
+export function createMockExtraction(spec = null) {
+  const templateSpec = spec ? normalizeSpec(spec) : null
+  return normalizeExtraction({
+    version: 2,
+    template_id: templateSpec?.id ?? "",
+    page_width: templateSpec?.page_width ?? 612,
+    page_height: templateSpec?.page_height ?? 792,
+    warnings: [],
+    lines: templateSpec ? mockTemplateLines(templateSpec) : mockFreeformLines(),
+  }, { spec: templateSpec })
+}
+
+export function createMockFreeformExtraction() {
+  return createMockExtraction(null)
 }
 
 function bytesOf(value) {
@@ -274,22 +461,27 @@ function xmlEscape(value) {
 }
 
 function extractGlyph(line, segment) {
+  if (!Array.isArray(line.segments)) return null
+  const scale = 9.5 / Math.max(2, numberOr(line.x_height, 9.5))
+  const x0 = segment.x0 * scale
+  const x1 = segment.x1 * scale
   const strokes = []
   for (const stroke of line.strokes) {
-    const corrected = stroke.points.map(([x, y]) => [x + numberOr(line.dx), y + numberOr(line.dy)])
-    const overlaps = corrected.some(([x]) => x >= segment.x0 - 1.2 && x <= segment.x1 + 1.2)
+    const corrected = stroke.points.map(([x, y]) => [(x + numberOr(line.dx)) * scale, (y + numberOr(line.dy)) * scale])
+    const overlaps = corrected.some(([x]) => x >= x0 - 1.2 && x <= x1 + 1.2)
     if (!overlaps) continue
-    const points = corrected.map(([x, y]) => [round2(x - segment.x0), round2(y)])
+    const points = corrected.map(([x, y]) => [round2(x - x0), round2(y)])
     if (points.length === 1) points.push([points[0][0] + 0.2, points[0][1] + 0.2])
-    if (points.length > 1) strokes.push({ points, width: stroke.width })
+    if (points.length > 1) strokes.push({ points, width: stroke.width * scale })
   }
   if (!strokes.length) return null
-  return { width: Math.max(1, segment.x1 - segment.x0), strokes }
+  return { width: Math.max(1, x1 - x0), strokes }
 }
 
 function glyphMap(adjusted) {
   const map = new Map()
   for (const line of adjusted.lines) {
+    if (line.skipped || !Array.isArray(line.segments)) continue
     for (const segment of line.segments) {
       if (segment.excluded || !segment.ch || segment.ch === " " || map.has(segment.ch)) continue
       const glyph = extractGlyph(line, segment)
@@ -358,27 +550,53 @@ function mockPreviewSvg(adjusted, text, params) {
   return { svg, missing: [...missing].sort() }
 }
 
+function normalizeSingleLine(value) {
+  const parsed = parseJsonValue(value, "line JSON") ?? {}
+  return normalizeExtraction({ version: 2, lines: [parsed] }).lines[0]
+}
+
 export class MockHwEngine {
   constructor() {
     this.kind = "mock"
     this.supportsSample = true
     this.supportsExport = false
     this.template = null
+    this.templateKey = ""
     this.adjusted = null
   }
 
-  async getTemplate() {
-    if (!this.template) {
-      const spec = createMockTemplateSpec()
+  async getTemplate(options = {}) {
+    const normalizedOptions = normalizeTemplateOptions(options)
+    const key = JSON.stringify(normalizedOptions)
+    if (!this.template || this.templateKey !== key) {
+      const spec = createMockTemplateSpec(normalizedOptions)
       this.template = { pdfBuffer: buildMockTemplatePdf(spec), spec }
+      this.templateKey = key
     }
     return this.template
   }
 
   async extract(file, specOverride) {
     await new Promise((resolve) => setTimeout(resolve, 180))
-    const { spec } = await this.getTemplate()
-    return createMockExtraction(specOverride ?? spec)
+    if (specOverride === undefined) {
+      const { spec } = await this.getTemplate()
+      return createMockExtraction(spec)
+    }
+    return createMockExtraction(specOverride ? normalizeSpec(specOverride) : null)
+  }
+
+  async segmentLine(lineJson) {
+    await new Promise((resolve) => setTimeout(resolve, 90))
+    const line = normalizeSingleLine(lineJson)
+    const transcript = line.transcript.trim()
+    if (!transcript) throw new Error("Type the line transcript before proposing splits.")
+    const segmented = {
+      ...line,
+      transcript,
+      segments: proposeSegmentsForTranscript(line, transcript),
+      words: wordSpansFor(transcript),
+    }
+    return normalizeSingleLine(buildWireLine(segmented))
   }
 
   async compile(adjustedJson) {
@@ -386,7 +604,7 @@ export class MockHwEngine {
     this.adjusted = normalizeExtraction(wire)
     return jsonBytes({
       format: "oblyxfont",
-      version: 1,
+      version: 2,
       mock: true,
       created_by: "oblyx mock engine",
       adjusted: wire,
@@ -395,7 +613,20 @@ export class MockHwEngine {
 
   async preview(text, paramsJson) {
     const params = parseJsonValue(paramsJson, "preview params") ?? {}
-    const adjusted = this.adjusted ?? createAdjustedExtraction(await this.extract())
+    let adjusted = this.adjusted
+    if (!adjusted) {
+      const extraction = createAdjustedExtraction(await this.extract(null, null))
+      extraction.lines = extraction.lines.map((line) => line.transcript ? line : {
+        ...line,
+        transcript: "the quick brown fox jumps over the lazy dog",
+        segments: null,
+      })
+      extraction.lines = extraction.lines.map((line) => ({
+        ...line,
+        segments: proposeSegmentsForTranscript(line, line.transcript),
+      }))
+      adjusted = extraction
+    }
     return mockPreviewSvg(adjusted, String(text ?? ""), params)
   }
 
@@ -471,8 +702,9 @@ export class WasmHwEngine {
     return result
   }
 
-  async getTemplate() {
-    const message = await this.request("hw_template", "hw_template_ready")
+  async getTemplate(options = {}) {
+    const optionsJson = JSON.stringify(normalizeTemplateOptions(options))
+    const message = await this.request("hw_template", "hw_template_ready", { optionsJson })
     return {
       pdfBuffer: bytesOf(message.pdfBuffer),
       spec: normalizeSpec(parseJsonValue(message.specJson, "template spec")),
@@ -480,11 +712,20 @@ export class WasmHwEngine {
   }
 
   async extract(file, spec) {
-    if (!file) throw new Error("Choose a filled .ntb or .goodnotes notebook first.")
+    if (!file) throw new Error("Choose a .ntb or .goodnotes notebook first.")
     const bytes = await file.arrayBuffer()
     await this.request("open", "opened", { buffer: bytes }, [bytes])
-    const message = await this.request("hw_extract", "hw_extracted", { specJson: JSON.stringify(spec) })
-    return normalizeExtraction(parseJsonValue(message.resultJson, "extraction result"))
+    const message = await this.request("hw_extract", "hw_extracted", {
+      specJson: spec ? JSON.stringify(spec) : null,
+    })
+    return normalizeExtraction(parseJsonValue(message.resultJson, "extraction result"), { spec })
+  }
+
+  async segmentLine(line) {
+    const parsed = parseJsonValue(line, "line JSON") ?? {}
+    const wireLine = Array.isArray(parsed?.strokes?.[0]?.normalized) ? parsed : buildWireLine(parsed)
+    const message = await this.request("hw_segment", "hw_segmented", { lineJson: JSON.stringify(wireLine) })
+    return normalizeSingleLine(parseJsonValue(message.lineJson, "segmented line"))
   }
 
   async compile(adjustedJson) {

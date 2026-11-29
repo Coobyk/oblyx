@@ -35,7 +35,8 @@ use oblyx::convert::{Sink, ZipSink, zip_member_layout};
 use oblyx::doc::{Document, Page};
 use oblyx::goodnotes_write::write_goodnotes_to_vec;
 use oblyx::handwrite::{
-    Profile, SynthParams, compile_profile, extract_json, preview_svg, synthesize, template_pdf,
+    Profile, SynthParams, compile_profile, extract_json, preview_svg, segment_line_json,
+    synthesize, template_pdf,
 };
 use oblyx::ntb_write::write_ntb_to_vec;
 use oblyx::render::pdf::document_to_pdf_with;
@@ -100,6 +101,9 @@ fn fail(msg: String) -> i32 {
 
 /// Rebuild the boxed slice handed out by `oblyx_alloc` (exact length/capacity).
 fn take_input(ptr: *mut u8, len: usize) -> Vec<u8> {
+    if len == 0 {
+        return Vec::new();
+    }
     unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) }.into_vec()
 }
 
@@ -141,7 +145,7 @@ pub extern "C" fn oblyx_alloc(len: usize) -> *mut u8 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn oblyx_free(ptr: *mut u8, len: usize) {
-    if !ptr.is_null() {
+    if !ptr.is_null() && len > 0 {
         drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) });
     }
 }
@@ -494,14 +498,19 @@ fn input_text(ptr: *mut u8, len: usize, label: &str) -> Result<String, String> {
     String::from_utf8(take_input(ptr, len)).map_err(|e| format!("{label} is not UTF-8: {e}"))
 }
 
-/// Generate the fixed handwriting calibration template. OUT is one JSON
-/// envelope whose `spec` member is the spec object itself and whose
-/// `pdf_base64` member carries the PDF bytes. The single-buffer ABI cannot
-/// return two unrelated byte strings, so base64 is the least surprising
-/// envelope; worker.js decodes it before transferring the PDF to the UI.
+/// Generate a handwriting capture template. Input is the template options
+/// JSON string (empty or null selects defaults). OUT is one JSON envelope
+/// whose `spec` member is the spec object itself and whose `pdf_base64`
+/// member carries the PDF bytes. The single-buffer ABI cannot return two
+/// unrelated byte strings, so base64 is the least surprising envelope;
+/// worker.js decodes it before transferring the PDF to the UI.
 #[unsafe(no_mangle)]
-pub extern "C" fn oblyx_hw_template() -> i32 {
-    match template_pdf() {
+pub extern "C" fn oblyx_hw_template(ptr: *mut u8, len: usize) -> i32 {
+    let options_json = match input_text(ptr, len, "template options") {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    match template_pdf(&options_json) {
         Ok((pdf, spec)) => {
             let pdf64 = base64::engine::general_purpose::STANDARD.encode(pdf);
             set_out(format!("{{\"spec\":{spec},\"pdf_base64\":\"{pdf64}\"}}").into_bytes())
@@ -532,6 +541,21 @@ pub extern "C" fn oblyx_hw_extract(ptr: *mut u8, len: usize) -> i32 {
             Err(e) => fail(format!("handwriting extraction failed: {e:#}")),
         }
     })
+}
+
+/// Segment one extracted ink line after its transcript is known. Input is
+/// either `{"line":…,"transcript":…}` or a bare extraction line object; OUT
+/// is that same line object with transcript, words and segments filled.
+#[unsafe(no_mangle)]
+pub extern "C" fn oblyx_hw_segment(ptr: *mut u8, len: usize) -> i32 {
+    let line_json = match input_text(ptr, len, "segment-line request") {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    match segment_line_json(&line_json) {
+        Ok(json) => set_out(json.into_bytes()),
+        Err(e) => fail(format!("handwriting line segmentation failed: {e:#}")),
+    }
 }
 
 /// Compile adjusted extraction JSON into a handwriting profile. OUT is the

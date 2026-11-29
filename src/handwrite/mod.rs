@@ -1,8 +1,15 @@
-//! Core handwriting calibration, extraction, profile compilation and
-//! synthesis. Everything in this module is pure Rust and wasm-compatible: the
-//! JSON functions below are the stable boundary used by the web layer.
+//! Core handwriting capture, extraction, profile compilation and synthesis.
+//! Everything in this module is pure Rust and wasm-compatible: the JSON
+//! functions below are the stable boundary used by the web layer.
+//!
+//! v2 capture is template-independent: ink lines are detected from notebook
+//! strokes themselves, and a per-line transcript supplies the ground truth.
+//! Normalized extraction coordinates use each line's left baseline point as
+//! origin, positive x along the fitted baseline and positive y downward along
+//! its normal (so body ink usually has negative y).
 
 pub mod extract;
+pub mod lines;
 pub mod profile;
 pub mod segment;
 pub mod synth;
@@ -11,26 +18,25 @@ pub mod template;
 use anyhow::{Context, Result};
 use serde::Serialize;
 
-use crate::doc::{Document, Page};
+use crate::doc::Document;
 use crate::render::svg::page_to_svg;
 
-pub use extract::{ExtractedLine, ExtractionResult, InkStroke, Segment, WordSpan};
+pub use extract::{
+    ExtractedLine, ExtractionResult, InkStroke, LineBBox, Segment, WordSpan, extract_json,
+    segment_line_json,
+};
 pub use profile::{AdjustedExtraction, GlyphEntry, GlyphVariant, NormalizedStroke, Profile};
 pub use synth::{SynthOutput, SynthParams, synthesize};
-pub use template::{LineKind, TemplateLine, TemplateSpec, template_spec_v1};
+pub use template::{
+    PaperSpec, PaperStyle, RulingSpacing, TemplateBlock, TemplateOptions, TemplatePageSize,
+    TemplatePageSpec, TemplateSpec, template_spec_v2,
+};
 
-/// Generate the fixed v1 calibration template. Returns PDF bytes and the
-/// template specification JSON whose geometry extraction later relies on.
-pub fn template_pdf() -> Result<(Vec<u8>, String)> {
-    template::template_pdf_and_spec()
-}
-
-/// Extract line-grouped normalized ink and proposed segmentation from decoded
-/// notebook pages. `spec_json` is the second value returned by [`template_pdf`].
-pub fn extract_json(spec_json: &str, doc: &Document, pages: &[Page]) -> Result<String> {
-    let spec: TemplateSpec = serde_json::from_str(spec_json).context("parse template spec JSON")?;
-    let extracted = extract::extract(&spec, doc, pages);
-    serde_json::to_string(&extracted).context("serialize extraction JSON")
+/// Generate a v2 natural-paper capture template. `options_json` uses the
+/// [`TemplateOptions`] shape; empty or `null` selects defaults. Returns PDF
+/// bytes plus the v2 spec JSON describing paper, pages, and reference blocks.
+pub fn template_pdf(options_json: &str) -> Result<(Vec<u8>, String)> {
+    template::template_pdf_and_spec(options_json)
 }
 
 /// Compile user-adjusted extraction JSON into `.oblyxfont` profile JSON.

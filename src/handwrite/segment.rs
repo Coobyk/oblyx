@@ -338,13 +338,18 @@ pub fn propose_segments(
 }
 
 pub fn segment_line(line: &mut ExtractedLine) {
+    if line.transcript.trim().is_empty() {
+        line.segments = None;
+        line.words.clear();
+        return;
+    }
     let (segments, words) = propose_segments(
         &line.strokes,
-        &line.prompt,
+        &line.transcript,
         line.x_height.max(1.0),
         line.ascender.max(line.x_height),
     );
-    line.segments = segments;
+    line.segments = Some(segments);
     line.words = words;
 }
 

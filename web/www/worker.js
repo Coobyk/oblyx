@@ -46,7 +46,7 @@ function withInput(bytes, fn) {
 async function init() {
   // Query string is the wasm hash. worker.js revalidates; the wasm file is
   // cached, so a new worker must not keep calling exports the cached module lacks.
-  const resp = await fetch("oblyx_web.wasm?v=bd668666885f");
+  const resp = await fetch("oblyx_web.wasm?v=9b6f372bdcb5");
   if (!resp.ok) throw new Error(`wasm download failed: HTTP ${resp.status}`);
   const imports = {
     oblyx: {
@@ -147,7 +147,8 @@ self.onmessage = (e) => {
         // The wasm ABI has one output buffer. oblyx_hw_template therefore returns
         // {"spec": <object>, "pdf_base64": <bytes>}; decode the PDF here so the
         // UI receives the same binary buffer it would have had with a two-value ABI.
-        const rc = W.oblyx_hw_template();
+        const optionsJson = typeof msg.optionsJson === "string" ? msg.optionsJson : "";
+        const rc = withInput(enc.encode(optionsJson), (p, n) => W.oblyx_hw_template(p, n));
         if (rc !== 0) throw new Error(outText());
         const envelope = JSON.parse(outText());
         const pdf = base64Bytes(envelope.pdf_base64 || "");
@@ -156,9 +157,16 @@ self.onmessage = (e) => {
         break;
       }
       case "hw_extract": {
-        const rc = withInput(enc.encode(msg.specJson || ""), (p, n) => W.oblyx_hw_extract(p, n));
+        const specJson = typeof msg.specJson === "string" && msg.specJson.trim() ? msg.specJson : "null";
+        const rc = withInput(enc.encode(specJson), (p, n) => W.oblyx_hw_extract(p, n));
         if (rc !== 0) throw new Error(outText());
         postMessage({ type: "hw_extracted", resultJson: outText() });
+        break;
+      }
+      case "hw_segment": {
+        const rc = withInput(enc.encode(msg.lineJson || ""), (p, n) => W.oblyx_hw_segment(p, n));
+        if (rc !== 0) throw new Error(outText());
+        postMessage({ type: "hw_segmented", lineJson: outText() });
         break;
       }
       case "hw_compile": {

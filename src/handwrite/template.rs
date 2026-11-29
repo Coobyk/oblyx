@@ -1,240 +1,631 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 
-use crate::doc::{Document, Item, Page, Stroke, TextBox};
-use crate::render::pdf::document_to_pdf;
+pub const TEMPLATE_VERSION: u32 = 2;
+pub const TEMPLATE_ID: &str = "natural-capture-v2";
+pub const INSTRUCTION: &str =
+    "Copy each paragraph naturally below it, in your normal handwriting — don't try to be neat.";
 
-pub const TEMPLATE_VERSION: u32 = 1;
-pub const TEMPLATE_ID: &str = "calibration-v1";
-pub const TEMPLATE_PAGE_W: f32 = 612.0;
-pub const TEMPLATE_PAGE_H: f32 = 792.0;
-
+const MM_TO_PT: f32 = 72.0 / 25.4;
+const DEFAULT_PAGES: usize = 4;
 const MARGIN_X: f32 = 54.0;
-const FIRST_BASELINE: f32 = 116.0;
-const LINE_STEP: f32 = 72.0;
-const LINES_PER_PAGE: usize = 9;
-const X_HEIGHT: f32 = 17.0;
-const ASCENDER: f32 = 25.0;
-const DESCENDER: f32 = 11.0;
+const BLOCK_TOP: f32 = 52.0;
+const PRINT_SIZE: f32 = 8.5;
+const PRINT_LEADING: f32 = 11.0;
+const CUSTOM_CHUNK_MAX_CHARS: usize = 320;
+const CUSTOM_MAX_PAGES: usize = 8;
 
-/// Fixed v1 calibration prompts. The line geometry is derived deterministically
-/// from this constant plus the constants above.
-const V1_PAGES: &[&[&str]] = &[
-    &[
-        "the quick brown fox jumps over the lazy dog",
-        "the end of the line is near the other side",
-        "he ran in the rain and came in again",
-        "to the top of the hill and back to the den",
-        "when the wind blows we wander the woods",
-        "there is more than one way to turn around",
-        "and the band played on under the round moon",
-        "you can see the sea and the sand at noon",
-        "pack my box with five dozen liquor jugs",
-    ],
-    &[
-        "the cat sat on the mat and ate the ham",
-        "he she we they them then there their this",
-        "in inside sing ring thing doing going seeing",
-        "er her ever never over under after better",
-        "an and hand sand land band stand grand",
-        "re are were here there more before sure",
-        "on one only once upon stone bone tone",
-        "at ate late mate water feather leather",
-        "nd end lend send spend friend around ground",
-    ],
-    &[
-        "the quick brown fox jumps over the lazy dog",
-        "how vexingly quick daft zebras jump",
-        "A B C D E F G H I J K L M",
-        "N O P Q R S T U V W X Y Z",
-        "The quick brown fox jumps over the lazy dog",
-        "Aa Bb Cc Dd Ee Ff Gg Hh Ii Jj Kk Ll Mm",
-        "Nn Oo Pp Qq Rr Ss Tt Uu Vv Ww Xx Yy Zz",
-        "the and of to in is you that it he for",
-        "a b c d e f g h i j k l m",
-    ],
-    &[
-        "n o p q r s t u v w x y z",
-        "0 1 2 3 4 5 6 7 8 9",
-        "1 2 3 4 5 6 7 8 9 0",
-        ". , ; : ' \" ! ? ( ) -",
-        "& @ # $ % + = / \\ _",
-        "the quick brown fox jumps over the lazy dog",
-        "the and of to in is you that it he for",
-        "writing letters gives the pen a steady rhythm",
-        "the quick brown fox jumps over the lazy dog",
-    ],
+/// Reference prose corpus. Paragraphs are deliberately ordinary rather than
+/// prompt-box writing: mixed sentence lengths, punctuation, numbers and case.
+/// A few coverage-rich constructions are woven into otherwise natural text.
+const CORPUS: &[&str] = &[
+    "When the quick brown fox next door jumped over our lazy dog, everyone at the fence laughed and kept walking. It was Tuesday, June 12, and the morning already felt warm.",
+    "Before the garage sale, I packed my box with five dozen liquor jugs, three cracked mugs, and a jar of buttons. Maya priced them at $2 each, then changed her mind.",
+    "A good notebook travels everywhere: into meetings, onto trains, beside the coffee machine, and back home again. The best pages are usually the messy ones.",
+    "On Friday evening we ordered two pizzas, one with mushrooms and one without, because Sam is allergic. Dinner cost 23 dollars, and nobody remembered napkins.",
+    "Bright vixens darted through the orchard while black quartz glinted in the path. The guide pointed once, quietly, and told us to judge the light for ourselves.",
+    "Please email the final draft by 8:30 tomorrow morning. If the attachment is too large, upload it to the shared folder and send a short note instead.",
+    "The museum opens at 10 a.m. on weekdays, but the quietest hour is just before lunch. We saw marble statues, brass keys, faded maps, and a tiny ivory whale.",
+    "Zoe keeps a brave little cactus beside her keyboard. She waters it every other Sunday, although the instructions clearly say once a month is enough.",
+    "At 6:15 the bus sighed to a stop, half empty and twenty minutes late. A violin case slid across the floor as the driver turned onto King Street.",
+    "The recipe calls for 2 cups of flour, 1 teaspoon of salt, 3 eggs, and just enough milk to make the batter pour slowly. Grandmother never measured anything.",
+    "Jasper wove six flaxen mats while the brown ducks quacked in the yard. It sounded chaotic, but he insisted the rhythm helped him work faster.",
+    "Our winter picnic was ambitious: hot soup, cold oranges, chocolate biscuits, and a thermos of tea. Snow gathered on the bench while we argued about chess.",
+    "Mr. Quinn fixed the noisy hinge with a drop of oil and a patient smile. 'Most repairs,' he said, 'are smaller than the worry that comes before them.'",
+    "The river gauge read 4.7 meters after the storm. By dawn the water had fallen, leaving silver branches, plastic bottles, and one bright green shoe along the bank.",
+    "A quick movement backstage made the audience gasp, but the young magician only adjusted his velvet jacket and began the trick again.",
+    "We need eggs, spinach, rice, coffee, paper towels, and printer ink from the market. If peaches are less than $4 a basket, buy enough for pie.",
+    "The train timetable changed in March 2025, yet nobody updated the faded poster at the station. Commuters still gather beneath it every morning at seven.",
+    "Nadia found a small brass key inside an envelope marked Do Not Open. Naturally, she opened it before breakfast and spent the day wondering which door it fit.",
+    "Exercise does not have to be dramatic. A walk around the block, ten careful stretches, or carrying groceries upstairs can be enough on a busy day.",
+    "The children's science fair included a paper volcano, a jar of pond water, three handmade rockets, and a surprisingly detailed chart of moon phases.",
 ];
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PaperStyle {
+    #[default]
+    Ruled,
+    Grid,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RulingSpacing {
+    Narrow,
+    #[default]
+    College,
+    Wide,
+}
+
+impl RulingSpacing {
+    pub fn millimeters(self) -> f32 {
+        match self {
+            Self::Narrow => 6.0,
+            Self::College => 7.0,
+            Self::Wide => 8.5,
+        }
+    }
+
+    pub fn points(self) -> f32 {
+        self.millimeters() * MM_TO_PT
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TemplatePageSize {
+    #[default]
+    Letter,
+    A4,
+}
+
+impl TemplatePageSize {
+    pub fn dimensions(self) -> (f32, f32) {
+        match self {
+            Self::Letter => (612.0, 792.0),
+            Self::A4 => (595.28, 841.89),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TemplateTextSource {
+    #[default]
+    Random,
+    Custom,
+}
+
+/// v2 capture-template options JSON. Shape:
+/// `{"paper":"ruled|grid","spacing":"narrow|college|wide","page_size":"letter|a4","pages":4,"seed":null,"text_source":"random|custom","custom_text":""}`.
+/// Missing fields use defaults; camelCase aliases are accepted for `pageSize`,
+/// `textSource` and `customText`. `seed` deterministically shuffles corpus
+/// paragraph selection. With `text_source:"custom"`, non-empty `custom_text`
+/// replaces corpus paragraphs and is chunked into per-page reference blocks.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TemplateOptions {
+    pub paper: PaperStyle,
+    pub spacing: RulingSpacing,
+    #[serde(alias = "pageSize")]
+    pub page_size: TemplatePageSize,
+    pub pages: usize,
+    pub seed: Option<u64>,
+    #[serde(alias = "textSource")]
+    pub text_source: TemplateTextSource,
+    #[serde(alias = "customText")]
+    pub custom_text: String,
+}
+
+impl Default for TemplateOptions {
+    fn default() -> Self {
+        Self {
+            paper: PaperStyle::Ruled,
+            spacing: RulingSpacing::College,
+            page_size: TemplatePageSize::Letter,
+            pages: DEFAULT_PAGES,
+            seed: None,
+            text_source: TemplateTextSource::Random,
+            custom_text: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PaperSpec {
+    pub style: PaperStyle,
+    pub spacing_mm: f32,
+    pub spacing_pt: f32,
+    pub margin_x: f32,
+    pub margin_top: f32,
+    pub margin_bottom: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TemplatePageSpec {
+    /// 1-based page number.
+    pub page: u32,
+    pub block_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TemplateBlock {
+    pub id: String,
+    /// 1-based page number. Every ink line detected on this page is initially
+    /// assigned a proportional slice of this block's `text`.
+    pub page: u32,
+    /// Full reference paragraph (not pre-wrapped).
+    pub text: String,
+    /// Index into the embedded corpus for random text, stable across template
+    /// versions. For custom text this is the zero-based custom block ordinal.
+    pub corpus_index: usize,
+    /// Printed block bounds in page points, y downward.
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    /// Lines as actually wrapped in the printable PDF.
+    #[serde(default)]
+    pub printed_lines: Vec<String>,
+}
+
+/// v2 template spec. Unlike v1 it contains no per-writing-line boxes; the
+/// geometry contract is only page size, ordinary paper ruling, and one
+/// reference block per page.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TemplateSpec {
     pub version: u32,
     pub id: String,
     pub page_width: f32,
     pub page_height: f32,
-    pub lines: Vec<TemplateLine>,
+    pub options: TemplateOptions,
+    pub paper: PaperSpec,
+    pub pages: Vec<TemplatePageSpec>,
+    pub blocks: Vec<TemplateBlock>,
+    pub instruction: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct TemplateLine {
-    pub id: String,
-    /// 1-based template page number.
-    pub page: u32,
-    pub x0: f32,
-    pub x1: f32,
-    /// Baseline y coordinate in points, measured from the top of the page to
-    /// match oblyx's document coordinate system.
-    pub baseline: f32,
-    pub x_height: f32,
-    pub ascender: f32,
-    pub descender: f32,
-    pub prompt: String,
-    pub kind: LineKind,
-}
+#[derive(Clone, Copy)]
+struct XorShift64(u64);
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum LineKind {
-    Sentence,
-    Letters,
-    Digits,
-    Symbols,
-}
+impl XorShift64 {
+    fn new(seed: u64) -> Self {
+        let state = seed ^ 0x9e37_79b9_7f4a_7c15;
+        Self(if state == 0 {
+            0x2545_f491_4f6c_dd1d
+        } else {
+            state
+        })
+    }
 
-fn kind_for(prompt: &str) -> LineKind {
-    if prompt.chars().any(|c| c.is_ascii_digit()) {
-        LineKind::Digits
-    } else if prompt.chars().any(|c| {
-        matches!(
-            c,
-            '.' | ','
-                | ';'
-                | ':'
-                | '!'
-                | '?'
-                | '&'
-                | '@'
-                | '#'
-                | '$'
-                | '%'
-                | '+'
-                | '='
-                | '/'
-                | '\\'
-                | '_'
-                | '('
-                | ')'
-        )
-    }) {
-        LineKind::Symbols
-    } else if prompt.split_whitespace().all(|w| w.chars().count() <= 2) {
-        LineKind::Letters
-    } else {
-        LineKind::Sentence
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
     }
 }
 
-pub fn template_spec_v1() -> TemplateSpec {
-    let mut lines = Vec::new();
-    for (page_idx, prompts) in V1_PAGES.iter().enumerate() {
-        assert_eq!(prompts.len(), LINES_PER_PAGE);
-        for (line_idx, prompt) in prompts.iter().enumerate() {
-            lines.push(TemplateLine {
-                id: format!("p{}-l{:02}", page_idx + 1, line_idx + 1),
-                page: page_idx as u32 + 1,
-                x0: MARGIN_X,
-                x1: TEMPLATE_PAGE_W - MARGIN_X,
-                baseline: FIRST_BASELINE + line_idx as f32 * LINE_STEP,
-                x_height: X_HEIGHT,
-                ascender: ASCENDER,
-                descender: DESCENDER,
-                prompt: (*prompt).to_string(),
-                kind: kind_for(prompt),
-            });
+fn corpus_selection(options: &TemplateOptions) -> Vec<usize> {
+    let count = options.pages.clamp(1, CORPUS.len());
+    let mut indexes: Vec<usize> = (0..CORPUS.len()).collect();
+    if let Some(seed) = options.seed {
+        let mut rng = XorShift64::new(seed);
+        for i in (1..indexes.len()).rev() {
+            let j = (rng.next() % (i as u64 + 1)) as usize;
+            indexes.swap(i, j);
         }
+    }
+    indexes.into_iter().take(count).collect()
+}
+
+fn flush_custom_paragraph(paragraphs: &mut Vec<String>, current: &mut String) {
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        paragraphs.push(trimmed.to_string());
+    }
+    current.clear();
+}
+
+/// Blank lines are explicit page breaks. Single newlines are ordinary prose
+/// whitespace, which keeps pasted text easy to edit in the small UI textarea.
+fn custom_paragraphs(text: &str) -> Vec<String> {
+    let mut paragraphs = Vec::new();
+    let mut current = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            flush_custom_paragraph(&mut paragraphs, &mut current);
+        } else {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(trimmed);
+        }
+    }
+    flush_custom_paragraph(&mut paragraphs, &mut current);
+    paragraphs
+}
+
+fn sentence_pieces(paragraph: &str) -> Vec<String> {
+    let mut pieces = Vec::new();
+    let mut start = 0usize;
+    let mut chars = paragraph.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if !matches!(ch, '.' | '!' | '?') {
+            continue;
+        }
+        let end = idx + ch.len_utf8();
+        if matches!(chars.peek(), Some((_, next)) if next.is_whitespace()) {
+            let piece = paragraph[start..end].trim();
+            if !piece.is_empty() {
+                pieces.push(piece.to_string());
+            }
+            start = end;
+        }
+    }
+    if start < paragraph.len() {
+        let piece = paragraph[start..].trim();
+        if !piece.is_empty() {
+            pieces.push(piece.to_string());
+        }
+    }
+    if pieces.is_empty() && !paragraph.trim().is_empty() {
+        pieces.push(paragraph.trim().to_string());
+    }
+    pieces
+}
+
+fn push_chunk(chunks: &mut Vec<String>, current: &mut String) {
+    if !current.is_empty() {
+        chunks.push(std::mem::take(current));
+    }
+}
+
+fn append_chunk_piece(chunks: &mut Vec<String>, current: &mut String, piece: &str) {
+    let piece_len = piece.chars().count();
+    let current_len = current.chars().count();
+    if !current.is_empty() && current_len + piece_len + 1 > CUSTOM_CHUNK_MAX_CHARS {
+        push_chunk(chunks, current);
+    }
+    if !current.is_empty() {
+        current.push(' ');
+    }
+    current.push_str(piece);
+}
+
+fn word_chunks(text: &str) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        append_chunk_piece(&mut chunks, &mut current, word);
+    }
+    push_chunk(&mut chunks, &mut current);
+    chunks
+}
+
+/// Split one pasted paragraph into page-sized reference blocks. Sentence
+/// boundaries are preferred; very long sentences fall back to word wrapping.
+fn chunk_custom_paragraph(paragraph: &str) -> Vec<String> {
+    let normalized = paragraph.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= CUSTOM_CHUNK_MAX_CHARS {
+        return if normalized.is_empty() {
+            Vec::new()
+        } else {
+            vec![normalized]
+        };
+    }
+
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    for sentence in sentence_pieces(&normalized) {
+        if sentence.chars().count() > CUSTOM_CHUNK_MAX_CHARS {
+            push_chunk(&mut chunks, &mut current);
+            chunks.extend(word_chunks(&sentence));
+        } else {
+            append_chunk_piece(&mut chunks, &mut current, &sentence);
+        }
+    }
+    push_chunk(&mut chunks, &mut current);
+    chunks
+}
+
+fn custom_text_blocks(options: &TemplateOptions) -> Vec<String> {
+    if options.text_source != TemplateTextSource::Custom {
+        return Vec::new();
+    }
+    custom_paragraphs(&options.custom_text)
+        .iter()
+        .flat_map(|paragraph| chunk_custom_paragraph(paragraph))
+        .take(CUSTOM_MAX_PAGES)
+        .collect()
+}
+
+fn char_print_width(ch: char) -> f32 {
+    match ch {
+        ' ' => 0.28,
+        'i' | 'l' | 'j' | '.' | ',' | '\'' | ':' | ';' | '!' | '|' => 0.24,
+        'm' | 'w' | 'M' | 'W' => 0.78,
+        c if c.is_ascii_uppercase() || c.is_ascii_digit() => 0.58,
+        _ => 0.46,
+    }
+}
+
+fn print_width(text: &str, size: f32) -> f32 {
+    text.chars().map(char_print_width).sum::<f32>() * size
+}
+
+fn wrap_block(text: &str, width: f32, size: f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let candidate = if current.is_empty() {
+            word.to_string()
+        } else {
+            format!("{current} {word}")
+        };
+        if !current.is_empty() && print_width(&candidate, size) > width {
+            lines.push(std::mem::take(&mut current));
+            current.push_str(word);
+        } else {
+            current = candidate;
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// Build the v2 spec for already-normalized options.
+pub fn template_spec_v2(options: &TemplateOptions) -> TemplateSpec {
+    let (page_width, page_height) = options.page_size.dimensions();
+    let custom = custom_text_blocks(options);
+    let block_texts: Vec<(usize, String)> = if custom.is_empty() {
+        corpus_selection(options)
+            .into_iter()
+            .map(|corpus_index| (corpus_index, CORPUS[corpus_index].to_string()))
+            .collect()
+    } else {
+        custom.into_iter().enumerate().collect()
+    };
+    let printable_width = page_width - MARGIN_X * 2.0;
+    let mut pages = Vec::new();
+    let mut blocks = Vec::new();
+    for (idx, (corpus_index, text)) in block_texts.into_iter().enumerate() {
+        let page = idx as u32 + 1;
+        let id = format!("p{page}-block");
+        let printed_lines = wrap_block(&text, printable_width, PRINT_SIZE);
+        let height = printed_lines.len() as f32 * PRINT_LEADING + 5.0;
+        pages.push(TemplatePageSpec {
+            page,
+            block_id: id.clone(),
+        });
+        blocks.push(TemplateBlock {
+            id,
+            page,
+            text,
+            corpus_index,
+            x: MARGIN_X,
+            y: BLOCK_TOP,
+            width: printable_width,
+            height,
+            printed_lines,
+        });
     }
     TemplateSpec {
         version: TEMPLATE_VERSION,
-        id: TEMPLATE_ID.to_string(),
-        page_width: TEMPLATE_PAGE_W,
-        page_height: TEMPLATE_PAGE_H,
-        lines,
+        id: TEMPLATE_ID.into(),
+        page_width,
+        page_height,
+        options: options.clone(),
+        paper: PaperSpec {
+            style: options.paper,
+            spacing_mm: options.spacing.millimeters(),
+            spacing_pt: options.spacing.points(),
+            margin_x: MARGIN_X,
+            margin_top: 42.0,
+            margin_bottom: 42.0,
+        },
+        pages,
+        blocks,
+        instruction: INSTRUCTION.into(),
     }
 }
 
-fn guide(x0: f32, y: f32, x1: f32, width: f32, dash: Option<[f32; 2]>) -> Item {
-    Item::Stroke(Stroke {
-        points: vec![[x0, y], [x1, y]],
-        width,
-        rgba: [0.78, 0.81, 0.85, 1.0],
-        dash,
-        parented: false,
-    })
+pub fn parse_template_options(options_json: &str) -> Result<TemplateOptions> {
+    if options_json.trim().is_empty() || options_json.trim() == "null" {
+        return Ok(TemplateOptions::default());
+    }
+    serde_json::from_str(options_json).context("parse template options JSON")
 }
 
-/// Build the printable calibration template in the shared document model.
-///
-/// The returned `Document` is empty except for attachment bookkeeping (the
-/// template has no attachments); the pages contain the guide strokes, prompt
-/// text, and footer labels.
-pub fn template_document(spec: &TemplateSpec) -> (Document, Vec<Page>) {
-    let page_count = spec.lines.iter().map(|l| l.page).max().unwrap_or(0);
-    let mut pages: Vec<Page> = (1..=page_count)
-        .map(|page| Page {
-            uuid: format!("template-page-{page}"),
-            items: Vec::new(),
-            width: spec.page_width,
-            height: spec.page_height,
-        })
-        .collect();
-
-    for line in &spec.lines {
-        let Some(page) = pages.get_mut(line.page.saturating_sub(1) as usize) else {
-            continue;
-        };
-        let x_height_y = line.baseline - line.x_height;
-        let ascender_y = line.baseline - line.ascender;
-        let descender_y = line.baseline + line.descender;
-        page.items
-            .push(guide(line.x0, line.baseline, line.x1, 0.65, None));
-        page.items
-            .push(guide(line.x0, x_height_y, line.x1, 0.45, Some([2.0, 3.0])));
-        page.items
-            .push(guide(line.x0, ascender_y, line.x1, 0.4, Some([1.5, 3.5])));
-        page.items
-            .push(guide(line.x0, descender_y, line.x1, 0.4, Some([1.5, 3.5])));
-        page.items.push(Item::Text(TextBox {
-            x: line.x0,
-            y: ascender_y - 8.0,
-            size: 8.0,
-            text: line.prompt.clone(),
-            font: None,
-            rgb: [0.43, 0.45, 0.49],
-            bold: false,
-        }));
+fn num(v: f32) -> String {
+    if !v.is_finite() {
+        return "0".into();
     }
-
-    for page in &mut pages {
-        page.items.push(Item::Text(TextBox {
-            x: MARGIN_X,
-            y: spec.page_height - 18.0,
-            size: 6.5,
-            text: format!("oblyx-template:v{}:{}", spec.version, spec.id),
-            font: None,
-            rgb: [0.62, 0.64, 0.68],
-            bold: false,
-        }));
+    let mut s = format!("{v:.2}");
+    while s.contains('.') && s.ends_with('0') {
+        s.pop();
     }
-    (Document::empty(), pages)
+    if s.ends_with('.') {
+        s.pop();
+    }
+    if s == "-0" { "0".into() } else { s }
 }
 
+fn pdf_escape(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        match ch {
+            '(' | ')' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            // WinAnsi em dash. Keeping this as an octal escape avoids writing
+            // non-ASCII UTF-8 into a WinAnsi literal string.
+            '—' => out.push_str("\\227"),
+            c if (c as u32) < 128 => out.push(c),
+            _ => out.push('?'),
+        }
+    }
+    out
+}
+
+fn text_op(x: f32, y_topdown: f32, size: f32, gray: f32, text: &str, page_h: f32) -> String {
+    format!(
+        "{} g\nBT /F1 {} Tf 1 0 0 1 {} {} Tm ({}) Tj ET\n",
+        num(gray),
+        num(size),
+        num(x),
+        num(page_h - y_topdown),
+        pdf_escape(text)
+    )
+}
+
+fn line_op(x0: f32, y0: f32, x1: f32, y1: f32, page_h: f32) -> String {
+    format!(
+        "{} {} m {} {} l S\n",
+        num(x0),
+        num(page_h - y0),
+        num(x1),
+        num(page_h - y1)
+    )
+}
+
+fn page_content(spec: &TemplateSpec, page_no: u32) -> String {
+    let w = spec.page_width;
+    let h = spec.page_height;
+    let mut s = String::with_capacity(16 * 1024);
+    s.push_str("q\n1 1 1 rg\n0 0 ");
+    s.push_str(&num(w));
+    s.push(' ');
+    s.push_str(&num(h));
+    s.push_str(" re f\nQ\n");
+
+    // Ordinary notebook paper across the whole page. The printed block sits on
+    // top of this normal ruling; there are no capture boxes.
+    s.push_str("0.78 0.85 0.9 RG\n0.45 w\n");
+    let left = spec.paper.margin_x;
+    let right = w - spec.paper.margin_x;
+    let mut y = spec.paper.margin_top;
+    while y <= h - spec.paper.margin_bottom {
+        s.push_str(&line_op(left, y, right, y, h));
+        y += spec.paper.spacing_pt;
+    }
+    if spec.paper.style == PaperStyle::Grid {
+        let mut x = left;
+        while x <= right + 0.1 {
+            s.push_str(&line_op(
+                x,
+                spec.paper.margin_top,
+                x,
+                h - spec.paper.margin_bottom,
+                h,
+            ));
+            x += spec.paper.spacing_pt;
+        }
+    }
+
+    if page_no == 1 {
+        s.push_str(&text_op(left, 32.0, 8.0, 0.36, &spec.instruction, h));
+    }
+    if let Some(block) = spec.blocks.iter().find(|b| b.page == page_no) {
+        let mut ty = block.y + PRINT_SIZE;
+        for line in &block.printed_lines {
+            s.push_str(&text_op(block.x, ty, PRINT_SIZE, 0.48, line, h));
+            ty += PRINT_LEADING;
+        }
+    }
+    s.push_str(&text_op(
+        left,
+        h - 20.0,
+        6.5,
+        0.62,
+        &format!(
+            "oblyx-template:v{}:{}:page {}",
+            spec.version, spec.id, page_no
+        ),
+        h,
+    ));
+    s
+}
+
+fn build_pdf(page_width: f32, page_height: f32, contents: &[String]) -> Vec<u8> {
+    let page_count = contents.len();
+    let object_count = 3 + page_count * 2;
+    let mut objects: Vec<Vec<u8>> = vec![Vec::new(); object_count + 1];
+    objects[1] = b"<< /Type /Catalog /Pages 2 0 R >>".to_vec();
+    let mut kids = String::new();
+    for i in 0..page_count {
+        let _ = write!(kids, "{} 0 R ", 4 + i * 2);
+    }
+    objects[2] = format!("<< /Type /Pages /Kids [{kids}] /Count {page_count} >>").into_bytes();
+    objects[3] =
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_vec();
+    for (i, content) in contents.iter().enumerate() {
+        let page_obj = 4 + i * 2;
+        let content_obj = page_obj + 1;
+        objects[page_obj] = format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
+            num(page_width),
+            num(page_height),
+            content_obj
+        )
+        .into_bytes();
+        let mut stream = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+        stream.extend_from_slice(content.as_bytes());
+        stream.extend_from_slice(b"\nendstream");
+        objects[content_obj] = stream;
+    }
+
+    let mut out = Vec::with_capacity(64 * 1024);
+    out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+    let mut offsets = vec![0usize; object_count + 1];
+    for i in 1..=object_count {
+        offsets[i] = out.len();
+        out.extend_from_slice(format!("{i} 0 obj\n").as_bytes());
+        out.extend_from_slice(&objects[i]);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n", object_count + 1).as_bytes());
+    out.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in offsets.iter().skip(1) {
+        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            object_count + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+/// Render a v2 natural-capture template PDF. The PDF is written directly here
+/// rather than through `render::pdf` because that renderer intentionally has a
+/// fixed A4 MediaBox; template printing needs exact letter/A4 geometry.
 pub fn render_template_pdf(spec: &TemplateSpec) -> Vec<u8> {
-    let (doc, pages) = template_document(spec);
-    document_to_pdf(&pages, &doc)
+    let contents: Vec<String> = spec
+        .pages
+        .iter()
+        .map(|p| page_content(spec, p.page))
+        .collect();
+    build_pdf(spec.page_width, spec.page_height, &contents)
 }
 
-pub fn template_pdf_and_spec() -> Result<(Vec<u8>, String)> {
-    let spec = template_spec_v1();
+pub fn template_pdf_and_spec(options_json: &str) -> Result<(Vec<u8>, String)> {
+    let options = parse_template_options(options_json)?;
+    let spec = template_spec_v2(&options);
     let pdf = render_template_pdf(&spec);
     Ok((pdf, serde_json::to_string(&spec)?))
 }
@@ -244,59 +635,98 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v1_spec_is_deterministic_and_complete() {
-        let a = template_spec_v1();
-        let b = template_spec_v1();
-        assert_eq!(a, b);
-        assert_eq!(a.version, 1);
-        assert_eq!(a.lines.len(), V1_PAGES.len() * LINES_PER_PAGE);
-        assert!(a.lines.iter().any(|l| l.kind == LineKind::Digits));
-        assert!(a.lines.iter().any(|l| l.kind == LineKind::Symbols));
-        assert!(a.lines.iter().any(|l| l.prompt.contains('A')));
-        let joined = a
-            .lines
-            .iter()
-            .map(|l| l.prompt.as_str())
+    fn corpus_has_required_size_and_coverage() {
+        assert!((15..=25).contains(&CORPUS.len()));
+        let joined = CORPUS.join(" ");
+        for ch in b"abcdefghijklmnopqrstuvwxyz" {
+            assert!(joined.contains(*ch as char), "missing {}", *ch as char);
+        }
+        assert!(joined.chars().any(|c| c.is_ascii_digit()));
+        assert!(
+            joined
+                .chars()
+                .any(|c| matches!(c, '.' | ',' | '\'' | ':' | '$'))
+        );
+    }
+
+    #[test]
+    fn default_spec_has_blocks_not_line_boxes() {
+        let spec = template_spec_v2(&TemplateOptions::default());
+        assert_eq!(spec.version, 2);
+        assert_eq!(spec.pages.len(), DEFAULT_PAGES);
+        assert_eq!(spec.blocks.len(), DEFAULT_PAGES);
+        assert!(
+            spec.blocks
+                .iter()
+                .all(|b| !b.text.is_empty() && !b.printed_lines.is_empty())
+        );
+        assert_eq!(spec.instruction, INSTRUCTION);
+    }
+
+    #[test]
+    fn seeded_selection_is_deterministic_and_shuffleable() {
+        let a = template_spec_v2(&TemplateOptions {
+            seed: Some(42),
+            ..TemplateOptions::default()
+        });
+        let b = template_spec_v2(&TemplateOptions {
+            seed: Some(42),
+            ..TemplateOptions::default()
+        });
+        let c = template_spec_v2(&TemplateOptions {
+            seed: Some(43),
+            ..TemplateOptions::default()
+        });
+        assert_eq!(a.blocks, b.blocks);
+        assert_ne!(a.blocks, c.blocks);
+    }
+
+    #[test]
+    fn custom_text_replaces_corpus_and_splits_pages() {
+        let first = "My own capture paragraph stays exactly here.";
+        let second = (0..14)
+            .map(|i| format!("Sentence {i} gives the copier another natural line."))
             .collect::<Vec<_>>()
             .join(" ");
-        for ch in b"abcdefghijklmnopqrstuvwxyz" {
-            assert!(
-                joined.contains(*ch as char),
-                "missing lowercase {}",
-                *ch as char
-            );
-        }
+        let spec = template_spec_v2(&TemplateOptions {
+            pages: 4,
+            text_source: TemplateTextSource::Custom,
+            custom_text: format!("{first}\n\n{second}"),
+            ..TemplateOptions::default()
+        });
+
+        assert!(spec.blocks.len() >= 3);
+        assert_eq!(spec.pages.len(), spec.blocks.len());
+        assert_eq!(spec.blocks[0].text, first);
+        assert_eq!(spec.blocks[0].corpus_index, 0);
+        assert_eq!(spec.blocks[1].corpus_index, 1);
+        assert!(
+            spec.blocks
+                .iter()
+                .all(|block| !CORPUS.contains(&block.text.as_str()))
+        );
+        assert!(
+            spec.blocks
+                .iter()
+                .all(|block| block.text.chars().count() <= CUSTOM_CHUNK_MAX_CHARS)
+        );
+        assert!(
+            spec.blocks
+                .iter()
+                .all(|block| !block.printed_lines.is_empty())
+        );
     }
 
     #[test]
-    fn template_document_has_guides_prompts_and_footer() {
-        let spec = template_spec_v1();
-        let (_doc, pages) = template_document(&spec);
-        assert_eq!(pages.len(), 4);
-        assert_eq!(pages[0].width, 612.0);
-        let strokes = pages[0]
-            .items
-            .iter()
-            .filter(|i| matches!(i, Item::Stroke(_)))
-            .count();
-        assert_eq!(strokes, LINES_PER_PAGE * 4);
-        let texts: Vec<_> = pages[0]
-            .items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Text(t) => Some(t.text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(texts.contains(&"the quick brown fox jumps over the lazy dog"));
-        assert!(texts.iter().any(|t| t.starts_with("oblyx-template:v1:")));
-    }
-
-    #[test]
-    fn template_pdf_is_pdf() {
-        let spec = template_spec_v1();
+    fn pdf_media_box_matches_requested_page_size() {
+        let spec = template_spec_v2(&TemplateOptions {
+            page_size: TemplatePageSize::A4,
+            ..TemplateOptions::default()
+        });
         let pdf = render_template_pdf(&spec);
         assert!(pdf.starts_with(b"%PDF-"));
-        assert!(pdf.len() > 1000);
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/MediaBox [0 0 595.28 841.89]"));
+        assert!(!text.contains("/MediaBox [0 0 612 792]"));
     }
 }

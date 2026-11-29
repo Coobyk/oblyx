@@ -1,26 +1,26 @@
-use std::collections::BTreeMap;
-
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::doc::{Document, Item, Page};
+use crate::doc::{Document, Page};
+use crate::handwrite::lines::detect_lines;
 use crate::handwrite::segment;
-use crate::handwrite::template::{TemplateLine, TemplateSpec};
-
-const H_MARGIN: f32 = 14.0;
-const V_MARGIN: f32 = 8.0;
-const MIN_ASSIGN_FRACTION: f32 = 0.45;
-const NONUNIFORM_SCALE_TOLERANCE: f32 = 0.02;
+use crate::handwrite::template::{TEMPLATE_VERSION, TemplateSpec};
 
 /// JSON extraction payload. Coordinates in [`InkStroke::normalized`] are
-/// two-element `[x, y]` arrays in template-spec points, with the template
-/// line's `(x0, baseline)` as the origin. Positive y is downward, so x-height
-/// ink is normally negative.
+/// two-element `[x, y]` arrays in source-page points, with the line's left
+/// baseline point `(bbox.x0, baseline)` as the origin. Positive y is downward
+/// along the baseline normal, so x-height ink is normally negative; positive x
+/// follows the possibly slightly sloped baseline left-to-right.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ExtractionResult {
     #[serde(default)]
     pub version: u32,
+    /// Capture-template id when a v2 spec was supplied, otherwise empty for
+    /// freeform notebook extraction.
     #[serde(default)]
     pub template_id: String,
+    /// Width/height of the first extracted page (or the template page size
+    /// when a spec is present). Individual pages may differ in freeform input.
     #[serde(default)]
     pub page_width: f32,
     #[serde(default)]
@@ -31,27 +31,46 @@ pub struct ExtractionResult {
     pub lines: Vec<ExtractedLine>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct LineBBox {
+    /// Axis-aligned ink bounds in source-page coordinates, y downward.
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+}
+
+impl LineBBox {
+    pub fn width(self) -> f32 {
+        self.x1 - self.x0
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ExtractedLine {
     /// JSON name is `lineId` for the web editor; `line_id` is accepted as an
     /// input alias for hand-written fixtures.
     #[serde(rename = "lineId", alias = "line_id")]
     pub line_id: String,
+    /// 1-based source notebook page.
     pub page: u32,
-    #[serde(default)]
-    pub prompt: String,
-    #[serde(default)]
-    pub x0: f32,
-    #[serde(default)]
-    pub x1: f32,
+    pub bbox: LineBBox,
+    /// Baseline y coordinate at `bbox.x0`, in source-page coordinates.
     #[serde(default)]
     pub baseline: f32,
+    /// Estimated body height of lowercase letters in points. See lines.rs for
+    /// the deliberately robust percentile heuristic used in v2.
     #[serde(default)]
     pub x_height: f32,
+    /// Estimated distances from baseline to ascender/descender extremes.
     #[serde(default)]
     pub ascender: f32,
     #[serde(default)]
     pub descender: f32,
+    /// Baseline angle in radians. Positive values descend left-to-right in the
+    /// page's y-down coordinate system.
+    #[serde(default)]
+    pub slope: f32,
     /// Optional user nudge in normalized line coordinates, applied while
     /// compiling the profile.
     #[serde(default)]
@@ -60,38 +79,26 @@ pub struct ExtractedLine {
     pub dy: f32,
     #[serde(default)]
     pub strokes: Vec<InkStroke>,
+    /// Ground-truth text for this ink line. It is pre-filled from a capture
+    /// template when available and edited by the user for freeform notes. For
+    /// evolutionary compatibility, old `prompt` input is accepted as an alias.
+    #[serde(default, alias = "prompt")]
+    pub transcript: String,
+    /// Proposed character segmentation. This is JSON `null` until
+    /// `segment_line_json` (or the editor) has run with a known transcript.
     #[serde(default)]
-    pub warnings: Vec<String>,
-    #[serde(default)]
-    pub segments: Vec<Segment>,
+    pub segments: Option<Vec<Segment>>,
+    /// Whitespace-delimited transcript words, filled together with segments.
     #[serde(default)]
     pub words: Vec<WordSpan>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
-impl ExtractedLine {
-    fn from_template(line: &TemplateLine) -> Self {
-        Self {
-            line_id: line.id.clone(),
-            page: line.page,
-            prompt: line.prompt.clone(),
-            x0: line.x0,
-            x1: line.x1,
-            baseline: line.baseline,
-            x_height: line.x_height,
-            ascender: line.ascender,
-            descender: line.descender,
-            dx: 0.0,
-            dy: 0.0,
-            strokes: Vec::new(),
-            warnings: Vec::new(),
-            segments: Vec::new(),
-            words: Vec::new(),
-        }
-    }
-}
-
-/// One ink stroke. `points` are the original page coordinates; `normalized`
-/// uses the line-local coordinate system documented on [`ExtractionResult`].
+/// One ink stroke. `points` are the original finite page coordinates;
+/// `normalized` uses the line-local coordinate system documented on
+/// [`ExtractionResult`]. `normalized_width` is in the same source-page point
+/// units (v2 performs no template scaling).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct InkStroke {
     pub points: Vec<[f32; 2]>,
@@ -102,9 +109,9 @@ pub struct InkStroke {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Segment {
-    /// One Unicode scalar value from the prompt, encoded as a JSON string.
+    /// One Unicode scalar value from the transcript, encoded as a JSON string.
     pub ch: String,
-    /// Character index in the prompt (not a byte index).
+    /// Character index in the transcript (not a byte index).
     pub char_index: usize,
     /// Boundary x positions in line-local normalized coordinates.
     pub x0: f32,
@@ -118,7 +125,7 @@ pub struct Segment {
     pub excluded: bool,
 }
 
-/// A whitespace-delimited prompt word. `char_end` is exclusive.
+/// A whitespace-delimited transcript word. `char_end` is exclusive.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WordSpan {
     pub word: String,
@@ -126,259 +133,229 @@ pub struct WordSpan {
     pub char_end: usize,
 }
 
-fn finite_points(points: &[[f32; 2]]) -> impl Iterator<Item = &[f32; 2]> {
-    points
-        .iter()
-        .filter(|p| p[0].is_finite() && p[1].is_finite())
+fn distribute_block_text(text: &str, widths: &[f32]) -> Vec<String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if widths.is_empty() || words.is_empty() {
+        return Vec::new();
+    }
+    if widths.len() == 1 {
+        return vec![words.join(" ")];
+    }
+
+    // Inclusive-ish character positions: the trailing space is part of each
+    // word's visual advance. The final target is exact, so no text is lost.
+    let mut positions = Vec::with_capacity(words.len());
+    let mut acc = 0usize;
+    for word in &words {
+        acc += word.chars().count() + 1;
+        positions.push(acc);
+    }
+    let total_chars = acc as f32;
+    let clean_widths: Vec<f32> = widths.iter().map(|w| w.max(1.0)).collect();
+    let total_width: f32 = clean_widths.iter().sum();
+
+    let mut out = Vec::with_capacity(widths.len());
+    let mut start = 0usize;
+    let mut width_acc = 0.0;
+    for (line_idx, clean_width) in clean_widths.iter().enumerate() {
+        if line_idx + 1 == widths.len() {
+            out.push(words[start..].join(" "));
+            break;
+        }
+        width_acc += clean_width;
+        let target = total_chars * width_acc / total_width;
+        let mut end = start;
+        while end < words.len() && (positions[end] as f32) <= target {
+            end += 1;
+        }
+        // Keep the distribution monotonic and avoid starving later lines when
+        // there are enough words. Imperfect word allocation is expected: the
+        // editor is the correction surface.
+        let remaining_lines_after = widths.len() - line_idx - 1;
+        if end == start && words.len() - start > remaining_lines_after {
+            end = start + 1;
+        }
+        if words.len() - end < remaining_lines_after {
+            end = words.len().saturating_sub(remaining_lines_after).max(start);
+        }
+        out.push(words[start..end].join(" "));
+        start = end;
+    }
+    while out.len() < widths.len() {
+        out.push(String::new());
+    }
+    out
 }
 
-fn inside_fraction(points: &[[f32; 2]], line: &TemplateLine) -> f32 {
-    let mut total = 0usize;
-    let mut inside = 0usize;
-    let top = line.baseline - line.ascender - V_MARGIN;
-    let bottom = line.baseline + line.descender + V_MARGIN;
-    let left = line.x0 - H_MARGIN;
-    let right = line.x1 + H_MARGIN;
-    for p in finite_points(points) {
-        total += 1;
-        if p[0] >= left && p[0] <= right && p[1] >= top && p[1] <= bottom {
-            inside += 1;
+fn prefill_transcripts(lines: &mut [ExtractedLine], spec: &TemplateSpec) {
+    for block in &spec.blocks {
+        let mut indexes: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.page == block.page && !line.strokes.is_empty())
+            .map(|(idx, _)| idx)
+            .collect();
+        if indexes.is_empty() {
+            continue;
+        }
+        // Extraction output is already sorted top-to-bottom per page, but sort
+        // again defensively because line ids are not a geometry guarantee.
+        indexes.sort_by(|&a, &b| lines[a].baseline.total_cmp(&lines[b].baseline));
+        let widths: Vec<f32> = indexes.iter().map(|&idx| lines[idx].bbox.width()).collect();
+        let pieces = distribute_block_text(&block.text, &widths);
+        for (idx, piece) in indexes.into_iter().zip(pieces) {
+            lines[idx].transcript = piece;
         }
     }
-    if total == 0 {
-        0.0
-    } else {
-        inside as f32 / total as f32
-    }
 }
 
-fn page_scale(
-    page: &Page,
-    spec: &TemplateSpec,
-    page_no: u32,
-    warnings: &mut Vec<String>,
-) -> (f32, f32) {
-    let sx = if page.width.is_finite() && page.width > 0.0 && spec.page_width > 0.0 {
-        spec.page_width / page.width
-    } else {
-        warnings.push(format!(
-            "page {page_no}: invalid page width {}; using unscaled x coordinates",
-            page.width
-        ));
-        1.0
-    };
-    let sy = if page.height.is_finite() && page.height > 0.0 && spec.page_height > 0.0 {
-        spec.page_height / page.height
-    } else {
-        warnings.push(format!(
-            "page {page_no}: invalid page height {}; using unscaled y coordinates",
-            page.height
-        ));
-        1.0
-    };
-    if sx.is_finite() && sy.is_finite() && (sx / sy - 1.0).abs() > NONUNIFORM_SCALE_TOLERANCE {
-        warnings.push(format!(
-            "page {page_no}: non-uniform scale x={sx:.5}, y={sy:.5}; using independent axes"
-        ));
+fn parse_optional_spec(spec_json: &str) -> Result<Option<TemplateSpec>> {
+    let trimmed = spec_json.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Ok(None);
     }
-    (sx, sy)
+    let spec: TemplateSpec = serde_json::from_str(trimmed).context("parse template spec JSON")?;
+    if spec.version != TEMPLATE_VERSION {
+        bail!(
+            "unsupported template spec version {}; expected v{} natural-capture spec",
+            spec.version,
+            TEMPLATE_VERSION
+        );
+    }
+    Ok(Some(spec))
 }
 
-/// Extract template-line ink from decoded notebook pages.
+/// Extract template-independent line ink from decoded notebook pages.
 ///
-/// Notebook pages are mapped to template pages in order (`TemplateLine::page`
-/// is 1-based). Only [`Item::Stroke`] participates; PDF backgrounds, text,
+/// Notebook pages are used in order and page numbers are 1-based. Only
+/// `Item::Stroke` participates; PDF backgrounds, printed reference text,
 /// shapes and images are intentionally ignored. The `Document` argument is
 /// part of the stable boundary API for future attachment-aware heuristics.
-pub fn extract(spec: &TemplateSpec, _doc: &Document, pages: &[Page]) -> ExtractionResult {
+pub fn extract(spec: Option<&TemplateSpec>, _doc: &Document, pages: &[Page]) -> ExtractionResult {
     let mut warnings = Vec::new();
-    let mut by_page: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    for (idx, line) in spec.lines.iter().enumerate() {
-        by_page.entry(line.page).or_default().push(idx);
+    let mut lines = Vec::new();
+    for (page_idx, page) in pages.iter().enumerate() {
+        let page_no = page_idx as u32 + 1;
+        let detected = detect_lines(page, page_no);
+        warnings.extend(detected.warnings);
+        lines.extend(detected.lines);
     }
 
-    let max_template_page = by_page.keys().max().copied().unwrap_or(0);
-    if pages.len() as u32 > max_template_page {
-        warnings.push(format!(
-            "notebook has {} page(s), template has {max_template_page}; extra pages ignored",
-            pages.len()
-        ));
+    if let Some(spec) = spec {
+        prefill_transcripts(&mut lines, spec);
     }
 
-    let mut lines: Vec<ExtractedLine> = spec
-        .lines
-        .iter()
-        .map(ExtractedLine::from_template)
-        .collect();
-    for (page_no, line_indexes) in &by_page {
-        if *page_no == 0 {
-            warnings.push("template line uses page 0; template pages are 1-based".to_string());
-            continue;
-        }
-        let Some(page) = pages.get((*page_no - 1) as usize) else {
-            warnings.push(format!(
-                "template page {page_no} is missing from the notebook ({} page(s))",
-                pages.len()
-            ));
-            continue;
-        };
-        let (sx, sy) = page_scale(page, spec, *page_no, &mut warnings);
-        let mut unassigned = 0usize;
-        for item in &page.items {
-            let Item::Stroke(st) = item else {
-                continue;
-            };
-            let scaled: Vec<[f32; 2]> = finite_points(&st.points)
-                .map(|p| [p[0] * sx, p[1] * sy])
-                .collect();
-            if scaled.is_empty() {
-                continue;
-            }
-            let mut best: Option<(usize, f32)> = None;
-            for &line_idx in line_indexes {
-                let frac = inside_fraction(&scaled, &spec.lines[line_idx]);
-                if best.is_none_or(|(_, best_frac)| frac > best_frac) {
-                    best = Some((line_idx, frac));
-                }
-            }
-            let Some((line_idx, frac)) = best else {
-                continue;
-            };
-            if frac < MIN_ASSIGN_FRACTION {
-                unassigned += 1;
-                continue;
-            }
-            let template_line = &spec.lines[line_idx];
-            let normalized: Vec<[f32; 2]> = scaled
-                .iter()
-                .map(|p| [p[0] - template_line.x0, p[1] - template_line.baseline])
-                .collect();
-            lines[line_idx].strokes.push(InkStroke {
-                points: st.points.clone(),
-                normalized,
-                width: st.width,
-                normalized_width: st.width * (sx + sy) * 0.5,
-            });
-        }
-        if unassigned > 0 {
-            warnings.push(format!(
-                "page {page_no}: {unassigned} stroke(s) did not fall inside a template line band"
-            ));
-        }
-    }
-
-    for line in &mut lines {
-        segment::segment_line(line);
-        if line.strokes.is_empty() {
-            line.warnings
-                .push("no ink assigned to this line".to_string());
-        }
-    }
-
+    let first_width = pages.first().map(|p| p.width).unwrap_or(0.0);
+    let first_height = pages.first().map(|p| p.height).unwrap_or(0.0);
     ExtractionResult {
-        version: spec.version,
-        template_id: spec.id.clone(),
-        page_width: spec.page_width,
-        page_height: spec.page_height,
+        version: 2,
+        template_id: spec.map(|s| s.id.clone()).unwrap_or_default(),
+        page_width: spec.map(|s| s.page_width).unwrap_or(first_width),
+        page_height: spec.map(|s| s.page_height).unwrap_or(first_height),
         warnings,
         lines,
     }
 }
 
+/// JSON extraction boundary. `spec_json` may be empty or `null` for freeform
+/// notebook input; otherwise it must be the v2 spec returned by
+/// `template_pdf`.
+pub fn extract_json(spec_json: &str, doc: &Document, pages: &[Page]) -> Result<String> {
+    let spec = parse_optional_spec(spec_json)?;
+    let extracted = extract(spec.as_ref(), doc, pages);
+    serde_json::to_string(&extracted).context("serialize extraction JSON")
+}
+
+#[derive(Deserialize)]
+struct SegmentLineRequest {
+    line: ExtractedLine,
+    transcript: Option<String>,
+}
+
+/// Segment one extraction line on demand.
+///
+/// Preferred input shape:
+/// `{"line": <one extraction line object>, "transcript": "ground truth"}`.
+/// The `transcript` member may be omitted when the line object already carries
+/// it. For convenience a bare extraction line object is also accepted.
+///
+/// Output is the line object itself (not an envelope), with `transcript`,
+/// `words` and non-null `segments` filled. Segment x coordinates use the same
+/// normalized line coordinates as the input strokes.
+pub fn segment_line_json(line_json: &str) -> Result<String> {
+    let value: serde_json::Value =
+        serde_json::from_str(line_json).context("parse segment-line request JSON")?;
+    let (mut line, transcript) = if value.get("line").is_some() {
+        let request: SegmentLineRequest =
+            serde_json::from_value(value).context("parse segment-line request")?;
+        let transcript = request
+            .transcript
+            .unwrap_or_else(|| request.line.transcript.clone());
+        (request.line, transcript)
+    } else {
+        let line: ExtractedLine =
+            serde_json::from_value(value).context("parse extraction line JSON")?;
+        let transcript = line.transcript.clone();
+        (line, transcript)
+    };
+    if transcript.trim().is_empty() {
+        bail!(
+            "line {} needs a non-empty transcript before segmentation",
+            line.line_id
+        );
+    }
+    line.transcript = transcript;
+    segment::segment_line(&mut line);
+    serde_json::to_string(&line).context("serialize segmented line JSON")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::doc::{Stroke, TextBox};
-    use crate::handwrite::template::template_spec_v1;
 
     #[test]
-    fn extraction_roundtrips_json() {
-        let spec = template_spec_v1();
-        let line = &spec.lines[0];
-        let page = Page {
-            uuid: "p1".into(),
-            width: spec.page_width,
-            height: spec.page_height,
-            items: vec![Item::Stroke(Stroke {
-                points: vec![
-                    [line.x0 + 4.0, line.baseline - 3.0],
-                    [line.x0 + 20.0, line.baseline - 7.0],
-                ],
-                width: 2.0,
-                rgba: [0.0, 0.0, 0.0, 1.0],
-                dash: None,
-                parented: false,
-            })],
-        };
-        let doc = Document::empty();
-        let result = extract(&spec, &doc, &[page]);
-        assert_eq!(result.lines[0].strokes.len(), 1);
-        assert_eq!(result.lines[0].strokes[0].normalized[0], [4.0, -3.0]);
-        let json = serde_json::to_string(&result).unwrap();
-        assert!(json.contains("\"lineId\""));
-        let back: ExtractionResult = serde_json::from_str(&json).unwrap();
-        assert_eq!(back, result);
+    fn block_text_distribution_is_proportional_and_lossless() {
+        let text = "one two three four five six seven eight nine ten";
+        let parts = distribute_block_text(text, &[2.0, 1.0, 1.0]);
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts.join(" "), text);
+        assert!(parts[0].split_whitespace().count() > parts[1].split_whitespace().count());
     }
 
     #[test]
-    fn groups_by_line_and_ignores_non_strokes() {
-        let spec = template_spec_v1();
-        let first = &spec.lines[0];
-        let second = &spec.lines[1];
-        let make_stroke = |line: &crate::handwrite::template::TemplateLine, x: f32| {
-            Item::Stroke(Stroke {
-                points: vec![
-                    [line.x0 + x, line.baseline - 4.0],
-                    [line.x0 + x + 8.0, line.baseline - 8.0],
-                ],
+    fn segment_line_request_json_shape() {
+        let line = ExtractedLine {
+            line_id: "l".into(),
+            page: 1,
+            bbox: LineBBox {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 10.0,
+                y1: 10.0,
+            },
+            baseline: 10.0,
+            x_height: 10.0,
+            ascender: 14.0,
+            descender: 4.0,
+            slope: 0.0,
+            dx: 0.0,
+            dy: 0.0,
+            strokes: vec![InkStroke {
+                points: vec![[0.0, 0.0], [20.0, -10.0]],
+                normalized: vec![[0.0, 0.0], [20.0, -10.0]],
                 width: 2.0,
-                rgba: [0.0, 0.0, 0.0, 1.0],
-                dash: None,
-                parented: false,
-            })
+                normalized_width: 2.0,
+            }],
+            transcript: String::new(),
+            segments: None,
+            words: Vec::new(),
+            warnings: Vec::new(),
         };
-        let page = Page {
-            uuid: "p1".into(),
-            width: spec.page_width,
-            height: spec.page_height,
-            items: vec![
-                make_stroke(first, 5.0),
-                make_stroke(second, 9.0),
-                Item::Text(TextBox {
-                    x: first.x0,
-                    y: first.baseline,
-                    size: 9.0,
-                    text: "not ink".into(),
-                    font: None,
-                    rgb: [0.0, 0.0, 0.0],
-                    bold: false,
-                }),
-            ],
-        };
-        let doc = Document::empty();
-        let result = extract(&spec, &doc, &[page]);
-        assert_eq!(result.lines[0].strokes.len(), 1);
-        assert_eq!(result.lines[1].strokes.len(), 1);
-        assert_eq!(result.lines[0].strokes[0].normalized[0][0], 5.0);
-        assert_eq!(result.lines[1].strokes[0].normalized[0][0], 9.0);
-    }
-
-    #[test]
-    fn nonuniform_scale_warns() {
-        let spec = template_spec_v1();
-        let page = Page {
-            uuid: "p1".into(),
-            width: spec.page_width * 2.0,
-            height: spec.page_height,
-            items: Vec::new(),
-        };
-        let doc = Document::empty();
-        let result = extract(&spec, &doc, &[page]);
-        assert!(
-            result
-                .warnings
-                .iter()
-                .any(|w| w.contains("non-uniform scale"))
-        );
+        let request = serde_json::json!({"line": line, "transcript": "hi"});
+        let out = segment_line_json(&request.to_string()).unwrap();
+        let segmented: ExtractedLine = serde_json::from_str(&out).unwrap();
+        assert_eq!(segmented.transcript, "hi");
+        assert_eq!(segmented.segments.as_ref().map(Vec::len), Some(2));
+        assert_eq!(segmented.words.len(), 1);
     }
 }

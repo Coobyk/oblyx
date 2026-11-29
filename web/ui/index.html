@@ -83,32 +83,76 @@
         <div class="hw-topline">
           <div>
             <h2>Handwriting profile</h2>
-            <p>Capture your cursive writing once, correct the letter splits, then type with your own ink.</p>
+            <p>Capture natural writing, transcribe each detected ink line, correct the letter splits, then type with your own ink.</p>
           </div>
           <span class="hw-engine" id="hw-engine-label">mock engine</span>
         </div>
 
         <div class="hw-steps" id="hw-steps" aria-label="Handwriting steps">
-          <button class="hw-step is-active" type="button" data-step="template"><span>1</span>Template</button>
+          <button class="hw-step is-active" type="button" data-step="template"><span>1</span>Paper</button>
           <button class="hw-step" type="button" data-step="upload"><span>2</span>Upload</button>
-          <button class="hw-step" type="button" data-step="editor" disabled><span>3</span>Adjust</button>
+          <button class="hw-step" type="button" data-step="editor" disabled><span>3</span>Transcribe</button>
           <button class="hw-step" type="button" data-step="preview" disabled><span>4</span>Preview</button>
         </div>
 
         <p class="error" id="hw-error" role="alert" hidden></p>
 
         <section class="hw-panel" id="hw-panel-template" data-panel="template">
-          <h3>Write the calibration template</h3>
-          <p class="hw-copy">Download the template, import it into Notability or GoodNotes, write each prompt in cursive on the guide lines, then export the notebook.</p>
-          <div class="hw-actions">
-            <button class="button button-primary hw-primary" id="hw-download-template" type="button">Download template PDF</button>
-            <button class="button button-ghost" id="hw-download-spec" type="button">Download spec JSON</button>
-            <label class="button button-ghost hw-file-button" for="hw-spec-file">
-              Upload spec JSON
-              <input id="hw-spec-file" type="file" accept=".json,application/json" />
-            </label>
+          <h3>Choose how to capture your writing</h3>
+          <p class="hw-copy">Either generate ordinary copy paper, or skip the template entirely and transcribe pages from a notebook you already use.</p>
+          <div class="hw-choice-grid">
+            <button class="hw-choice-card is-active" id="hw-use-template" type="button" aria-pressed="true">
+              <span class="hw-choice-title">Generate copy paper</span>
+              <span class="hw-choice-copy">Print natural paragraphs at the top of ruled or grid pages, copy them below in your normal handwriting, and get positional transcript prefill.</span>
+            </button>
+            <button class="hw-choice-card" id="hw-use-freeform" type="button" aria-pressed="false">
+              <span class="hw-choice-title">Use any existing notebook</span>
+              <span class="hw-choice-copy">Upload real notes with no template at all. Ink lines are detected and you type each transcript yourself.</span>
+            </button>
           </div>
-          <p class="hw-note" id="hw-template-status">Loading template…</p>
+
+          <div class="hw-template-settings" id="hw-template-settings">
+            <h4>Copy paper options</h4>
+            <p class="hw-copy">The point is natural writing: copy each paragraph in your normal handwriting. Don't slow down, print carefully, or try to be neat.</p>
+            <div class="hw-template-options">
+              <div class="hw-option" role="group" aria-label="Paper style">
+                <span>Paper</span>
+                <div class="segmented" id="hw-paper-style">
+                  <button class="segment is-active" type="button" data-value="ruled" aria-pressed="true">Ruled</button>
+                  <button class="segment" type="button" data-value="grid" aria-pressed="false">Grid</button>
+                </div>
+              </div>
+              <div class="hw-option" role="group" aria-label="Line spacing">
+                <span>Spacing</span>
+                <div class="segmented" id="hw-paper-spacing">
+                  <button class="segment" type="button" data-value="narrow" aria-pressed="false">Narrow</button>
+                  <button class="segment is-active" type="button" data-value="college" aria-pressed="true">College</button>
+                  <button class="segment" type="button" data-value="wide" aria-pressed="false">Wide</button>
+                </div>
+              </div>
+              <div class="hw-option" role="group" aria-label="Paragraph source">
+                <span>Text</span>
+                <div class="segmented" id="hw-text-source">
+                  <button class="segment is-active" type="button" data-value="random" aria-pressed="true">Random natural paragraphs</button>
+                  <button class="segment" type="button" data-value="custom" aria-pressed="false">Paste my own</button>
+                </div>
+              </div>
+            </div>
+            <label class="hw-field hw-custom-text" id="hw-custom-text-wrap" hidden>
+              <span>Paragraphs to print</span>
+              <textarea id="hw-custom-text" rows="5" placeholder="Paste one or more paragraphs. Blank lines start a new page."></textarea>
+            </label>
+            <div class="hw-actions">
+              <button class="button button-primary hw-primary" id="hw-download-template" type="button">Download template PDF</button>
+              <button class="button button-ghost" id="hw-regenerate-template" type="button">Update template</button>
+              <button class="button button-ghost" id="hw-download-spec" type="button">Download spec JSON</button>
+              <label class="button button-ghost hw-file-button" for="hw-spec-file">
+                Upload spec JSON
+                <input id="hw-spec-file" type="file" accept=".json,application/json" />
+              </label>
+            </div>
+            <p class="hw-note" id="hw-template-status">Loading template…</p>
+          </div>
           <div class="hw-step-actions">
             <span></span>
             <button class="button button-primary hw-primary" id="hw-to-upload" type="button">Continue</button>
@@ -116,13 +160,23 @@
         </section>
 
         <section class="hw-panel" id="hw-panel-upload" data-panel="upload" hidden>
-          <h3>Upload the filled notebook</h3>
-          <p class="hw-copy">Export the written template as a <code>.ntb</code> or <code>.goodnotes</code> file and choose it here. The notebook never leaves your device.</p>
+          <h3>Upload a notebook</h3>
+          <div class="hw-choice-grid hw-choice-grid-compact">
+            <button class="hw-choice-card is-active" id="hw-mode-template" type="button" aria-pressed="true">
+              <span class="hw-choice-title">Filled copy paper</span>
+              <span class="hw-choice-copy">Use the generated pages; transcripts are pre-filled positionally and can be corrected.</span>
+            </button>
+            <button class="hw-choice-card" id="hw-mode-freeform" type="button" aria-pressed="false">
+              <span class="hw-choice-title">Any existing notebook</span>
+              <span class="hw-choice-copy">No template involved. Detect ink lines from real notes and transcribe each line manually.</span>
+            </button>
+          </div>
+          <p class="hw-copy" id="hw-upload-copy">Export the written copy paper as a <code>.ntb</code> or <code>.goodnotes</code> file and choose it here. The notebook never leaves your device.</p>
           <label class="dropzone hw-dropzone" id="hw-notebook-dropzone" for="hw-notebook-file" tabindex="0">
             <input id="hw-notebook-file" type="file" accept=".goodnotes,.ntb,application/octet-stream" />
             <span class="upload-icon" aria-hidden="true">↑</span>
-            <span class="drop-title">Choose the filled notebook</span>
-            <span class="drop-hint">.goodnotes or .ntb</span>
+            <span class="drop-title" id="hw-drop-title">Choose the filled copy-paper notebook</span>
+            <span class="drop-hint" id="hw-drop-hint">.goodnotes or .ntb</span>
           </label>
           <div class="file-row" id="hw-notebook-row" hidden>
             <span class="file-symbol" aria-hidden="true">▤</span>
@@ -146,15 +200,19 @@
         <section class="hw-panel hw-panel-editor" id="hw-panel-editor" data-panel="editor" hidden>
           <div class="hw-editor-head">
             <div>
-              <h3>Adjust the letter splits</h3>
-              <p class="hw-copy">Drag the dashed boundaries, click damaged letters to exclude them, then approve each line.</p>
+              <h3>Transcribe and adjust each ink line</h3>
+              <p class="hw-copy">Type or correct the transcript, propose letter splits, drag the dashed boundaries, then approve the line. Skip diagrams and other non-text ink.</p>
             </div>
-            <div class="hw-progress" id="hw-progress">0/0 approved</div>
+            <div class="hw-progress-stack">
+              <button class="button button-ghost button-small" id="hw-approve-all" type="button">Approve segmented lines</button>
+              <div class="hw-progress" id="hw-progress">0/0 approved</div>
+            </div>
           </div>
+          <p class="hw-warning hw-compile-status" id="hw-compile-status" hidden></p>
           <div class="hw-editor-layout">
-            <aside class="hw-lines" aria-label="Template lines">
+            <aside class="hw-lines" aria-label="Detected ink lines">
               <div class="hw-lines-title">Lines</div>
-              <div class="hw-line-list" id="hw-line-list" role="listbox" aria-label="Template lines" tabindex="0"></div>
+              <div class="hw-line-list" id="hw-line-list" role="listbox" aria-label="Detected ink lines" tabindex="0"></div>
             </aside>
             <div class="hw-editor-main">
               <div class="hw-toolbar">
@@ -162,6 +220,15 @@
                   <button class="button button-ghost button-small" id="hw-zoom-out" type="button" aria-label="Zoom out">−</button>
                   <button class="button button-ghost button-small" id="hw-zoom-fit" type="button">Fit</button>
                   <button class="button button-ghost button-small" id="hw-zoom-in" type="button" aria-label="Zoom in">+</button>
+                </div>
+                <div class="hw-tool-group" aria-label="Line metric controls">
+                  <span class="hw-tool-label">Baseline</span>
+                  <button class="button button-ghost button-small" type="button" data-baseline-delta="-0.5" aria-label="Move baseline up">−</button>
+                  <button class="button button-ghost button-small" type="button" data-baseline-delta="0.5" aria-label="Move baseline down">+</button>
+                  <span class="hw-tool-label">X-height</span>
+                  <button class="button button-ghost button-small" type="button" data-xheight-delta="-0.5" aria-label="Decrease x-height">−</button>
+                  <button class="button button-ghost button-small" type="button" data-xheight-delta="0.5" aria-label="Increase x-height">+</button>
+                  <span class="hw-nudge-value" id="hw-metric-value">base 0 · xh 0</span>
                 </div>
                 <div class="hw-tool-group" aria-label="Ink nudge controls">
                   <span class="hw-tool-label">Ink</span>
@@ -172,15 +239,26 @@
                   <button class="button button-ghost button-small" id="hw-nudge-reset" type="button">Reset</button>
                   <span class="hw-nudge-value" id="hw-nudge-value">dx 0 · dy 0</span>
                 </div>
+                <button class="button button-ghost" id="hw-skip" type="button" aria-pressed="false">Skip line</button>
                 <button class="button button-primary hw-primary hw-approve" id="hw-approve" type="button">Approve line</button>
               </div>
+
+              <div class="hw-transcript-editor">
+                <label class="hw-transcript-label" for="hw-transcript">Transcript</label>
+                <div class="hw-transcript-row">
+                  <input id="hw-transcript" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Type exactly what this ink line says" />
+                  <button class="button button-ghost" id="hw-segment" type="button">Propose splits</button>
+                </div>
+                <p class="hw-note" id="hw-transcript-status"></p>
+              </div>
+
               <p class="hw-line-prompt" id="hw-line-prompt"></p>
               <p class="hw-warning" id="hw-line-warning" hidden></p>
               <div class="hw-canvas-wrap" id="hw-canvas-wrap">
                 <svg class="hw-canvas" id="hw-canvas" role="application" aria-label="Ink segmentation editor"></svg>
               </div>
               <div class="hw-editor-footer">
-                <p class="hw-note">Click a letter to exclude or restore it. Arrow keys move between lines; Enter approves.</p>
+                <p class="hw-note">Commit the transcript with Enter or by leaving the field. Click a letter to exclude or restore it. Arrow keys move between lines.</p>
                 <div class="hw-inline-actions">
                   <button class="button button-ghost" type="button" data-goto="upload">Back</button>
                   <button class="button button-primary hw-primary" type="button" data-goto="preview">Preview profile</button>
@@ -192,7 +270,7 @@
 
         <section class="hw-panel" id="hw-panel-preview" data-panel="preview" hidden>
           <h3>Preview and export</h3>
-          <p class="hw-copy">Type any text to test the compiled profile. Missing characters are letters that were excluded or absent from the template.</p>
+          <p class="hw-copy">Type any text to test the compiled profile. Missing characters are letters that were excluded, skipped, or never transcribed.</p>
           <label class="hw-field">
             <span>Preview text</span>
             <textarea id="hw-preview-text" rows="5">the quick brown fox jumps over the lazy dog</textarea>

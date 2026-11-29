@@ -4,6 +4,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::handwrite::extract::{ExtractedLine, ExtractionResult, Segment};
+use crate::handwrite::segment::words_for_prompt;
 
 /// User-adjusted extractor output. It intentionally has the same JSON shape
 /// as [`ExtractionResult`]; the editor changes boundary x positions, line
@@ -318,11 +319,11 @@ fn pen_stats(values: Vec<f32>) -> PenWidthStats {
     }
 }
 
-fn estimate_slant(lines: &[ExtractedLine]) -> f32 {
+fn estimate_slant(lines: &[ExtractedLine], global_x_height: f32) -> f32 {
     let mut weighted = 0.0;
     let mut weight_total = 0.0;
     for line in lines {
-        let xh = line.x_height.max(1.0);
+        let (xh, _, _) = robust_line_metrics(line, global_x_height);
         for st in &line.strokes {
             for pair in st.normalized.windows(2) {
                 let dx = pair[1][0] - pair[0][0];
@@ -354,6 +355,68 @@ fn valid_char_segment(seg: &Segment) -> bool {
         && seg.x1 > seg.x0
 }
 
+fn median(mut values: Vec<f32>) -> Option<f32> {
+    values.retain(|v| v.is_finite());
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(f32::total_cmp);
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        Some(values[mid])
+    } else {
+        Some((values[mid - 1] + values[mid]) * 0.5)
+    }
+}
+
+/// Median x-height across inked lines. It is the stability anchor for v2:
+/// one bad automatic line estimate must not rescale the entire profile.
+fn global_x_height(lines: &[ExtractedLine]) -> f32 {
+    median(
+        lines
+            .iter()
+            .filter(|l| !l.strokes.is_empty())
+            .map(|l| l.x_height)
+            .filter(|v| v.is_finite() && *v > 1.0 && *v < 120.0)
+            .collect(),
+    )
+    .unwrap_or(12.0)
+}
+
+/// Return `(x_height, ascender, descender)` for one line after plausibility
+/// rejection and median-relative clamping. Extraction still normalizes glyphs
+/// with the line-local estimate; these clamps only stop implausible estimates
+/// from exploding or vanishing. Ratios are intentionally generous because real
+/// handwriting size varies within a page.
+fn robust_line_metrics(line: &ExtractedLine, global_xh: f32) -> (f32, f32, f32) {
+    let fallback_xh = if global_xh.is_finite() && global_xh > 1.0 {
+        global_xh
+    } else {
+        12.0
+    };
+    let raw = if line.x_height.is_finite() && line.x_height > 1.0 && line.x_height < 120.0 {
+        line.x_height
+    } else {
+        fallback_xh
+    };
+    let xh = if fallback_xh > 0.0 {
+        fallback_xh * (raw / fallback_xh).clamp(0.55, 1.75)
+    } else {
+        raw
+    };
+    let ascender = if line.ascender.is_finite() && line.ascender > 0.0 {
+        line.ascender.clamp(xh * 0.9, xh * 2.4)
+    } else {
+        xh * 1.35
+    };
+    let descender = if line.descender.is_finite() && line.descender >= 0.0 {
+        line.descender.clamp(0.0, xh * 1.25)
+    } else {
+        xh * 0.25
+    };
+    (xh, ascender, descender)
+}
+
 /// Compile adjusted extraction data into a portable handwriting profile.
 pub fn compile_adjusted(adjusted: &AdjustedExtraction, id: &str) -> Result<Profile> {
     if adjusted.lines.is_empty() {
@@ -362,22 +425,47 @@ pub fn compile_adjusted(adjusted: &AdjustedExtraction, id: &str) -> Result<Profi
     let mut glyphs: BTreeMap<String, Vec<GlyphVariant>> = BTreeMap::new();
     let mut words: BTreeMap<String, WordFragment> = BTreeMap::new();
     let mut pen_values = Vec::new();
+    let global_xh = global_x_height(&adjusted.lines);
+    let mut metric_rows = Vec::new();
 
     for line in &adjusted.lines {
-        if !(line.x_height.is_finite() && line.x_height > 0.0) {
+        if line.strokes.is_empty() || line.transcript.trim().is_empty() {
             continue;
         }
-        let xh = line.x_height;
+        let Some(segments) = line.segments.as_ref() else {
+            bail!(
+                "line {} has a transcript but no segments; run segment_line_json after setting the transcript",
+                line.line_id
+            );
+        };
+        let expected_chars = line.transcript.chars().count();
+        if segments.len() != expected_chars {
+            bail!(
+                "line {} transcript has {} characters but {} segments; re-run segmentation after editing the transcript",
+                line.line_id,
+                expected_chars,
+                segments.len()
+            );
+        }
+        if segments.is_empty() {
+            bail!(
+                "line {} has no segmentable transcript characters",
+                line.line_id
+            );
+        }
+
+        let (xh, ascender, descender) = robust_line_metrics(line, global_xh);
+        metric_rows.push((xh, ascender, descender));
         let prepared = prepare_strokes(line);
         let mut all_extras = HashSet::new();
-        for seg in &line.segments {
+        for seg in segments {
             all_extras.extend(seg.extra_strokes.iter().copied());
         }
         for st in &prepared {
             pen_values.push(st.width / xh);
         }
 
-        for seg in &line.segments {
+        for seg in segments {
             if !valid_char_segment(seg) {
                 continue;
             }
@@ -400,9 +488,15 @@ pub fn compile_adjusted(adjusted: &AdjustedExtraction, id: &str) -> Result<Profi
                 });
         }
 
-        for word in &line.words {
+        let derived_words = if line.words.is_empty() {
+            Some(words_for_prompt(&line.transcript))
+        } else {
+            None
+        };
+        let word_spans = derived_words.as_ref().unwrap_or(&line.words);
+        for word in word_spans {
             if word.char_end <= word.char_start
-                || word.char_end > line.segments.len()
+                || word.char_end > segments.len()
                 || !word
                     .word
                     .chars()
@@ -411,7 +505,7 @@ pub fn compile_adjusted(adjusted: &AdjustedExtraction, id: &str) -> Result<Profi
             {
                 continue;
             }
-            let range = &line.segments[word.char_start..word.char_end];
+            let range = &segments[word.char_start..word.char_end];
             if range.iter().any(|s| {
                 s.excluded || !matches!(s.x1.partial_cmp(&s.x0), Some(std::cmp::Ordering::Greater))
             }) {
@@ -422,7 +516,7 @@ pub fn compile_adjusted(adjusted: &AdjustedExtraction, id: &str) -> Result<Profi
             let pieces = collect_word_pieces(
                 &prepared,
                 &all_extras,
-                &line.segments,
+                segments,
                 word.char_start,
                 word.char_end,
                 x0,
@@ -448,28 +542,10 @@ pub fn compile_adjusted(adjusted: &AdjustedExtraction, id: &str) -> Result<Profi
     }
 
     let metrics = ProfileMetrics {
-        mean_x_height: mean(
-            adjusted
-                .lines
-                .iter()
-                .filter(|l| !l.strokes.is_empty())
-                .map(|l| l.x_height),
-        ),
-        mean_ascender: mean(
-            adjusted
-                .lines
-                .iter()
-                .filter(|l| !l.strokes.is_empty())
-                .map(|l| l.ascender),
-        ),
-        mean_descender: mean(
-            adjusted
-                .lines
-                .iter()
-                .filter(|l| !l.strokes.is_empty())
-                .map(|l| l.descender),
-        ),
-        slant: estimate_slant(&adjusted.lines),
+        mean_x_height: mean(metric_rows.iter().map(|row| row.0)),
+        mean_ascender: mean(metric_rows.iter().map(|row| row.1)),
+        mean_descender: mean(metric_rows.iter().map(|row| row.2)),
+        slant: estimate_slant(&adjusted.lines, global_xh),
         pen_width: pen_stats(pen_values),
     };
 
@@ -498,7 +574,7 @@ pub fn profile_id(seed: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handwrite::extract::{InkStroke, WordSpan};
+    use crate::handwrite::extract::{InkStroke, LineBBox, WordSpan};
 
     #[test]
     fn polyline_clipping_interpolates_boundaries() {
@@ -562,7 +638,7 @@ mod tests {
             },
         ];
         ExtractionResult {
-            version: 1,
+            version: 2,
             template_id: "test".into(),
             page_width: 612.0,
             page_height: 792.0,
@@ -570,9 +646,14 @@ mod tests {
             lines: vec![ExtractedLine {
                 line_id: "l1".into(),
                 page: 1,
-                prompt: "ti".into(),
-                x0: 0.0,
-                x1: 100.0,
+                bbox: LineBBox {
+                    x0: 0.0,
+                    y0: 80.0,
+                    x1: 100.0,
+                    y1: 105.0,
+                },
+                transcript: "ti".into(),
+                slope: 0.0,
                 baseline: 100.0,
                 x_height: 10.0,
                 ascender: 15.0,
@@ -581,7 +662,7 @@ mod tests {
                 dy: 0.0,
                 strokes,
                 warnings: Vec::new(),
-                segments,
+                segments: Some(segments),
                 words: vec![WordSpan {
                     word: "ti".into(),
                     char_start: 0,
@@ -622,7 +703,7 @@ mod tests {
     #[test]
     fn excluded_glyph_is_skipped() {
         let mut adjusted = adjusted_fixture();
-        adjusted.lines[0].segments[0].excluded = true;
+        adjusted.lines[0].segments.as_mut().unwrap()[0].excluded = true;
         let profile = compile_adjusted(&adjusted, "test-profile").unwrap();
         assert!(!profile.glyphs.iter().any(|g| g.ch == "t"));
         assert!(profile.glyphs.iter().any(|g| g.ch == "i"));
