@@ -1,3 +1,4 @@
+import { fontAssetsForLanguages, languageEntry, normalizeLanguageList } from "./hwlanguages.js"
 import {
   buildAdjustedExtraction,
   buildWireLine,
@@ -12,13 +13,17 @@ import {
   wordSpansFor,
 } from "./hwmodel.js"
 
-const naturalParagraphs = [
-  "On quiet mornings I write the quick brown fox story in a small notebook, letting every letter keep its ordinary shape. Pack my box with five dozen liquor jugs before we leave.",
-  "Mara counts 0123456789 steps beside the river, then sketches bright vixens, lazy dogs, and a zigzag path through the grass. She never tries to make the page look perfect.",
-  "Before breakfast we judge whether the parchment feels smooth enough for ink. A few odd marks, commas, questions, and apostrophes belong in ordinary notes too.",
-  "The expedition journal mentions quartz, black sphinxes, velvet jackets, and six dozen careful measurements. Later, somebody adds a hurried exclamation in the margin!",
-  "When the rain stops, Felix copies a practical recipe: whisk eggs, measure flour, add lemon zest, and share the warm cake with neighbors. Numbers and capitals appear naturally.",
-]
+function corpusParagraphs(languages, pages) {
+  const selected = normalizeLanguageList(languages)
+  const paragraphs = []
+  for (let index = 0; index < pages; index++) {
+    const code = selected[index % selected.length]
+    const entry = languageEntry(code) ?? languageEntry("en")
+    const samples = entry.mockParagraphs.length ? entry.mockParagraphs : languageEntry("en").mockParagraphs
+    paragraphs.push(samples[Math.floor(index / selected.length) % samples.length])
+  }
+  return paragraphs
+}
 
 function noise(seed, index) {
   const x = Math.sin(seed * 12.9898 + index * 78.233) * 43758.5453
@@ -45,19 +50,7 @@ function shuffleCopy(values) {
 }
 
 function chunkLongParagraph(text, maxLength = 270) {
-  const words = text.split(/\s+/).filter(Boolean)
-  const chunks = []
-  let current = ""
-  for (const word of words) {
-    if (current && current.length + word.length + 1 > maxLength) {
-      chunks.push(current)
-      current = word
-    } else {
-      current = current ? `${current} ${word}` : word
-    }
-  }
-  if (current) chunks.push(current)
-  return chunks
+  return wrapText(text, maxLength)
 }
 
 function customParagraphs(text) {
@@ -69,7 +62,7 @@ function customParagraphs(text) {
 export function createMockTemplateSpec(rawOptions = {}) {
   const options = normalizeTemplateOptions(rawOptions)
   const custom = options.text_source === "custom" ? customParagraphs(options.custom_text) : []
-  const texts = custom.length ? custom : naturalParagraphs.slice(0, options.pages)
+  const texts = custom.length ? custom : corpusParagraphs(options.languages, options.pages)
   const marginX = 54
   const width = 612 - marginX * 2
   const blocks = texts.map((text, index) => {
@@ -109,15 +102,28 @@ function wrapText(text, maxChars) {
   const words = String(text ?? "").split(/\s+/).filter(Boolean)
   const lines = []
   let current = ""
+  const lengthOf = (value) => [...value].length
+  const pushCurrent = () => {
+    if (current) lines.push(current)
+    current = ""
+  }
   for (const word of words) {
-    if (current && current.length + word.length + 1 > maxChars) {
-      lines.push(current)
+    const chars = [...word]
+    if (chars.length > maxChars) {
+      pushCurrent()
+      for (let start = 0; start < chars.length; start += maxChars) {
+        lines.push(chars.slice(start, start + maxChars).join(""))
+      }
+      continue
+    }
+    if (current && lengthOf(current) + chars.length + 1 > maxChars) {
+      pushCurrent()
       current = word
     } else {
       current = current ? `${current} ${word}` : word
     }
   }
-  if (current) lines.push(current)
+  pushCurrent()
   return lines
 }
 
@@ -191,7 +197,8 @@ export function buildMockTemplatePdf(specInput) {
 }
 
 function charWidth(ch, seed) {
-  if (ch === " ") return 11
+  if (/\s/u.test(ch)) return 11
+  if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\uFF00-\uFFEF]/u.test(ch)) return 19 + noise(seed, 1) * 4
   if (/[iltfj.,;:'!|]/.test(ch)) return 8 + noise(seed, 1) * 3
   if (/[mwMW]/.test(ch)) return 19 + noise(seed, 2) * 3
   if (/[A-Z]/.test(ch)) return 15 + noise(seed, 3) * 4
@@ -200,6 +207,7 @@ function charWidth(ch, seed) {
 }
 
 function glyphHeight(ch) {
+  if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\uFF00-\uFFEF]/u.test(ch)) return 16
   if (/[A-Z0-9]/.test(ch)) return 16
   if (/[bdfhklt]/.test(ch)) return 16
   if (/[?'"]/.test(ch)) return 14
@@ -703,8 +711,18 @@ export class WasmHwEngine {
   }
 
   async getTemplate(options = {}) {
-    const optionsJson = JSON.stringify(normalizeTemplateOptions(options))
-    const message = await this.request("hw_template", "hw_template_ready", { optionsJson })
+    const normalized = normalizeTemplateOptions(options)
+    const optionsJson = JSON.stringify(normalized)
+    const fonts = fontAssetsForLanguages(normalized.languages)
+    // Worker protocol addition: hw_fonts_ensure carries the selected languages
+    // plus concrete same-directory font assets and receives hw_fonts_ready.
+    // hw_template also carries `fonts` so the worker can enforce the ordering
+    // even when a future caller invokes template generation directly.
+    await this.request("hw_fonts_ensure", "hw_fonts_ready", {
+      languages: normalized.languages,
+      fonts,
+    })
+    const message = await this.request("hw_template", "hw_template_ready", { optionsJson, fonts })
     return {
       pdfBuffer: bytesOf(message.pdfBuffer),
       spec: normalizeSpec(parseJsonValue(message.specJson, "template spec")),

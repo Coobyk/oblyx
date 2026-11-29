@@ -29,15 +29,18 @@ pub use extract::{
 pub use profile::{AdjustedExtraction, GlyphEntry, GlyphVariant, NormalizedStroke, Profile};
 pub use synth::{SynthOutput, SynthParams, synthesize};
 pub use template::{
-    PaperSpec, PaperStyle, RulingSpacing, TemplateBlock, TemplateOptions, TemplatePageSize,
-    TemplatePageSpec, TemplateSpec, template_spec_v2,
+    HAN_FONT_NAME, LATIN_FONT_NAME, PaperSpec, PaperStyle, RulingSpacing, TemplateBlock,
+    TemplateFont, TemplateOptions, TemplatePageSize, TemplatePageSpec, TemplateSpec,
+    template_spec_v2,
 };
 
 /// Generate a v2 natural-paper capture template. `options_json` uses the
-/// [`TemplateOptions`] shape; empty or `null` selects defaults. Returns PDF
-/// bytes plus the v2 spec JSON describing paper, pages, and reference blocks.
-pub fn template_pdf(options_json: &str) -> Result<(Vec<u8>, String)> {
-    template::template_pdf_and_spec(options_json)
+/// [`TemplateOptions`] shape; empty or `null` selects defaults. `fonts` is a
+/// list of `(font_name, font_bytes)` pairs; font bytes may be gzip-compressed.
+/// Returns PDF bytes plus the v2 spec JSON describing paper, pages, reference
+/// blocks, and glyph-coverage warnings.
+pub fn template_pdf(options_json: &str, fonts: &[TemplateFont<'_>]) -> Result<(Vec<u8>, String)> {
+    template::template_pdf_and_spec(options_json, fonts)
 }
 
 /// Compile user-adjusted extraction JSON into `.oblyxfont` profile JSON.

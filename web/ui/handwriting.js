@@ -1,5 +1,12 @@
 import { createHwEngine } from "./hwengine.js"
 import {
+  availableLanguageEntries,
+  fontNamesForLanguages,
+  normalizeLanguageList,
+  readStoredLanguages,
+  writeStoredLanguages,
+} from "./hwlanguages.js"
+import {
   adjustLineMetrics,
   boundariesOf,
   buildAdjustedExtraction,
@@ -27,6 +34,28 @@ function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
+function unicodeEscape(ch) {
+  const code = ch?.codePointAt?.(0) ?? 0
+  return `U+${code.toString(16).toUpperCase().padStart(code > 0xffff ? 6 : 4, "0")}`
+}
+
+function missingCharacterLabel(ch) {
+  const code = ch?.codePointAt?.(0) ?? 0
+  if (!ch || code < 32 || (code >= 0x7f && code < 0xa0)) return unicodeEscape(ch)
+  return code > 126 ? `${ch} ${unicodeEscape(ch)}` : ch
+}
+
+function segmentCharacterLabel(ch) {
+  const code = ch?.codePointAt?.(0) ?? 0
+  if (ch === " ") return "␣"
+  if (!ch || code < 32 || (code >= 0x7f && code < 0xa0)) return unicodeEscape(ch)
+  return ch
+}
+
+function wideGlyph(ch) {
+  return /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\uFF00-\uFFEF]/u.test(ch ?? "")
+}
+
 function downloadBuffer(name, buffer, type = "application/octet-stream") {
   const blob = new Blob([buffer], { type })
   const url = URL.createObjectURL(blob)
@@ -51,6 +80,14 @@ function pathFromPoints(points, project) {
   }).join(" ")
 }
 
+function browserStorage() {
+  try {
+    return globalThis.localStorage
+  } catch {
+    return null
+  }
+}
+
 export function initHandwriting() {
   const root = document.querySelector("#handwriting-view")
   if (!root) return
@@ -66,6 +103,8 @@ export function initHandwriting() {
     paperStyle: root.querySelector("#hw-paper-style"),
     paperSpacing: root.querySelector("#hw-paper-spacing"),
     textSource: root.querySelector("#hw-text-source"),
+    languageGrid: root.querySelector("#hw-language-grid"),
+    languageStatus: root.querySelector("#hw-language-status"),
     customTextWrap: root.querySelector("#hw-custom-text-wrap"),
     customText: root.querySelector("#hw-custom-text"),
     regenerateTemplate: root.querySelector("#hw-regenerate-template"),
@@ -122,7 +161,9 @@ export function initHandwriting() {
   const state = {
     engine: createHwEngine(),
     captureMode: "template",
-    templateOptions: normalizeTemplateOptions(),
+    templateOptions: normalizeTemplateOptions({
+      languages: readStoredLanguages(browserStorage()) ?? undefined,
+    }),
     templateToken: 0,
     spec: null,
     pdfBuffer: null,
@@ -350,12 +391,62 @@ export function initHandwriting() {
     }
   }
 
+  function languageInputs() {
+    return [...els.languageGrid.querySelectorAll("input[data-language]")]
+  }
+
+  function syncLanguageOptions() {
+    const inputs = languageInputs()
+    for (const input of inputs) input.checked = state.templateOptions.languages.includes(input.dataset.language)
+    const checked = inputs.filter((input) => input.checked)
+    for (const input of inputs) input.disabled = checked.length <= 1 && input.checked
+  }
+
+  function renderLanguageOptions() {
+    els.languageGrid.replaceChildren()
+    for (const entry of availableLanguageEntries()) {
+      const label = document.createElement("label")
+      label.className = "hw-language-toggle"
+      label.title = `${entry.label} requires ${entry.fonts.join(", ")}`
+      const input = document.createElement("input")
+      input.type = "checkbox"
+      input.dataset.language = entry.code
+      input.checked = state.templateOptions.languages.includes(entry.code)
+      const copy = document.createElement("span")
+      copy.className = "hw-language-copy"
+      const name = document.createElement("span")
+      name.className = "hw-language-name"
+      name.textContent = entry.label
+      const fonts = document.createElement("span")
+      fonts.className = "hw-language-font"
+      fonts.textContent = entry.fonts.join(" · ")
+      copy.append(name, fonts)
+      label.append(input, copy)
+      els.languageGrid.append(label)
+    }
+    syncLanguageOptions()
+  }
+
+  function selectedTemplateLanguages() {
+    const checked = languageInputs().filter((input) => input.checked).map((input) => input.dataset.language)
+    return normalizeLanguageList(checked.length ? checked : state.templateOptions.languages)
+  }
+
+  function persistLanguages(languages) {
+    state.templateOptions = {
+      ...state.templateOptions,
+      languages: writeStoredLanguages(browserStorage(), languages),
+    }
+    syncLanguageOptions()
+  }
+
   function templateOptionsFromUi() {
     return normalizeTemplateOptions({
       paper: selectedSegment(els.paperStyle),
       spacing: selectedSegment(els.paperSpacing),
       text_source: selectedSegment(els.textSource),
       custom_text: els.customText.value,
+      languages: selectedTemplateLanguages(),
     })
   }
 
@@ -755,7 +846,13 @@ export function initHandwriting() {
         "text-anchor": "middle",
         class: `hw-letter${segment.excluded ? " is-excluded" : ""}`,
       }, els.canvas)
-      label.textContent = segment.ch === " " ? "␣" : segment.ch
+      label.textContent = segmentCharacterLabel(segment.ch)
+      const labelWidth = x1 - x0
+      if (wideGlyph(segment.ch) && labelWidth < 17) {
+        label.setAttribute("font-size", String(Math.max(6.5, Math.min(10, labelWidth * 0.68))))
+        label.setAttribute("textLength", String(Math.max(5, labelWidth - 2)))
+        label.setAttribute("lengthAdjust", "spacingAndGlyphs")
+      }
       svgElement("rect", {
         x: x0,
         y: 0,
@@ -979,7 +1076,7 @@ export function initHandwriting() {
       els.previewOutput.innerHTML = result.svg || ""
       const missing = result.missing ?? []
       els.missing.hidden = missing.length === 0
-      els.missing.textContent = missing.length ? `Missing characters: ${missing.join("  ")}` : ""
+      els.missing.textContent = missing.length ? `Missing characters: ${missing.map(missingCharacterLabel).join("  ")}` : ""
       if (!result.svg) els.previewStatus.textContent = "The engine returned an empty preview."
     } catch (error) {
       if (request !== state.previewRequest) return
@@ -1059,6 +1156,22 @@ export function initHandwriting() {
     if (!button) return
     selectSegment(els.textSource, button.dataset.value)
     syncTemplateOptionVisibility()
+    void regenerateTemplate()
+  })
+  els.languageGrid.addEventListener("change", (event) => {
+    const input = event.target.closest("input[data-language]")
+    if (!input) return
+    const checked = languageInputs().filter((candidate) => candidate.checked)
+    if (!checked.length) {
+      input.checked = true
+      els.languageStatus.textContent = "Keep at least one language selected."
+      syncLanguageOptions()
+      return
+    }
+    const languages = checked.map((candidate) => candidate.dataset.language)
+    persistLanguages(languages)
+    const fonts = fontNamesForLanguages(languages)
+    els.languageStatus.textContent = fonts.length > 1 ? `Fonts: ${fonts.join(" + ")}` : ""
     void regenerateTemplate()
   })
   els.customText.addEventListener("change", () => void regenerateTemplate())
@@ -1248,6 +1361,7 @@ export function initHandwriting() {
   els.downloadProfile.addEventListener("click", () => void downloadProfile())
   els.exportTest.addEventListener("click", () => void exportTestPdf())
 
+  renderLanguageOptions()
   selectSegment(els.paperStyle, state.templateOptions.paper)
   selectSegment(els.paperSpacing, state.templateOptions.spacing)
   selectSegment(els.textSource, state.templateOptions.text_source)

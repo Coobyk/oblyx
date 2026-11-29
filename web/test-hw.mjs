@@ -45,6 +45,8 @@ const enc = new TextEncoder()
 const dec = new TextDecoder()
 
 for (const name of [
+  "oblyx_hw_font_add",
+  "oblyx_hw_fonts_clear",
   "oblyx_hw_template",
   "oblyx_hw_extract",
   "oblyx_hw_segment",
@@ -76,6 +78,13 @@ function callInput(fn, bytes, label) {
   return out
 }
 
+function callNoInput(fn, label) {
+  const rc = fn()
+  const out = outBytes()
+  if (rc !== 0) throw new Error(`${label}: ${dec.decode(out)}`)
+  return out
+}
+
 function callJson(fn, value, label) {
   return callInput(fn, enc.encode(JSON.stringify(value)), label)
 }
@@ -95,6 +104,11 @@ expectFailure(
   () => callInput(E.oblyx_hw_template, enc.encode("{"), "template"),
   /parse template options/,
   "template invalid options JSON",
+)
+expectFailure(
+  () => callJson(E.oblyx_hw_template, {}, "template"),
+  /missing required font data: font 'noto-sans'.*en/,
+  "template without session fonts",
 )
 expectFailure(
   () => callJson(E.oblyx_hw_extract, null, "extract"),
@@ -117,18 +131,47 @@ expectFailure(
   "export without profile",
 )
 
-// Template generation takes the v2 options object. Custom text replaces the
-// corpus; blank lines in the input become separate reference blocks/pages.
-const firstCustom = "Alpha capture text belongs on the first custom page."
-const secondCustom = "Beta capture text belongs on the second custom page, with 123 digits."
+// Load the committed font assets through the session font ABI. The bytes stay
+// gzip-compressed deliberately: Rust verifies the gzip roundtrip itself.
+function fontFrame(name, bytes) {
+  const nameBytes = enc.encode(name)
+  const frame = new Uint8Array(2 + nameBytes.length + bytes.length)
+  new DataView(frame.buffer).setUint16(0, nameBytes.length, true)
+  frame.set(nameBytes, 2)
+  frame.set(bytes, 2 + nameBytes.length)
+  return frame
+}
+
+async function loadTemplateFonts() {
+  for (const [name, file] of [
+    ["noto-sans", "noto-sans.ttf.gz"],
+    ["noto-sans-sc", "noto-sans-sc.otf.gz"],
+  ]) {
+    const bytes = new Uint8Array(await readFile(resolve(import.meta.dirname, "www/fonts", file)))
+    assert.equal(bytes[0], 0x1f, `${file} should be gzip-compressed`)
+    assert.equal(bytes[1], 0x8b)
+    callInput(E.oblyx_hw_font_add, fontFrame(name, bytes), `add font ${name}`)
+  }
+}
+
+await loadTemplateFonts()
+callNoInput(E.oblyx_hw_fonts_clear, "clear fonts")
+expectFailure(
+  () => callJson(E.oblyx_hw_template, {}, "template"),
+  /missing required font data/,
+  "template after clearing session fonts",
+)
+await loadTemplateFonts()
+
+// Generate a four-page template round-robin across Latin, Cyrillic, and Han
+// scripts. The resulting PDF must be font-object-free vector outlines.
 const templateOptions = {
   paper: "grid",
   spacing: "wide",
   page_size: "letter",
   pages: 4,
   seed: 11,
-  text_source: "custom",
-  custom_text: `${firstCustom}\n\n${secondCustom}`,
+  languages: ["en", "de", "ru", "zh"],
 }
 const templateBytes = callJson(E.oblyx_hw_template, templateOptions, "template")
 const envelope = JSON.parse(dec.decode(templateBytes))
@@ -139,7 +182,11 @@ assert.equal(pdf.subarray(0, 5).toString("latin1"), "%PDF-")
 assert.ok(pdf.length > 1000, "template PDF should not be empty")
 const pdfText = pdf.toString("latin1")
 assert.match(pdfText, /\/MediaBox \[0 0 612 792\]/, "letter template must use exact letter dimensions")
-assert.equal((pdfText.match(/\/MediaBox/g) ?? []).length, 2)
+assert.equal((pdfText.match(/\/MediaBox/g) ?? []).length, 4)
+assert.equal(pdfText.includes("/Font"), false, "template PDF must not contain font objects")
+assert.ok(pdfText.includes(" cm\n"), "template PDF should contain glyph transforms")
+assert.ok(pdfText.includes(" m\n"), "template PDF should contain path move operators")
+assert.ok(pdfText.includes("f\nQ"), "template PDF should contain filled outlines")
 
 const spec = envelope.spec
 assert.equal(spec.version, 2)
@@ -148,11 +195,13 @@ assert.equal(spec.page_width, 612)
 assert.equal(spec.page_height, 792)
 assert.equal(spec.paper.style, "grid")
 assert.equal(spec.paper.spacing_mm, 8.5)
-assert.equal(spec.options.text_source, "custom")
-assert.equal(spec.options.custom_text, templateOptions.custom_text)
-assert.equal(spec.pages.length, 2)
-assert.deepEqual(spec.blocks.map((block) => block.text), [firstCustom, secondCustom])
-assert.deepEqual(spec.blocks.map((block) => block.corpus_index), [0, 1])
+assert.equal(spec.options.text_source, "random")
+assert.deepEqual(spec.options.languages, templateOptions.languages)
+assert.equal(spec.pages.length, 4)
+assert.deepEqual(spec.blocks.map((block) => block.language), templateOptions.languages)
+assert.match(spec.blocks[2].text, /\p{Script=Cyrillic}/u)
+assert.match(spec.blocks[3].text, /\p{Script=Han}/u)
+assert.deepEqual(spec.warnings, [])
 assert.ok(spec.blocks.every((block) => block.printed_lines.length > 0))
 
 // Open the regenerated synthetic freeform notebook and extract without a spec.

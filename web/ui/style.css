@@ -322,6 +322,30 @@ button, input, select, textarea { font: inherit; }
 .hw-template-settings h4 { margin: 0; font-size: 13px; font-weight: 580; }
 .hw-template-options { display: flex; flex-direction: column; gap: 10px; margin-top: 13px; }
 .hw-option { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12px; }
+.hw-language-section { margin-top: 13px; padding-top: 12px; border-top: 1px solid var(--border); }
+.hw-language-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12px; font-weight: 520; }
+.hw-language-details { position: relative; color: var(--muted-foreground); font-size: 10px; font-weight: 430; }
+.hw-language-details summary { cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+.hw-language-details p { margin: 5px 0 0; line-height: 1.45; }
+.hw-language-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 7px; margin-top: 9px; }
+.hw-language-toggle {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--background);
+  cursor: pointer;
+  font-size: 11px;
+}
+.hw-language-toggle:hover { background: var(--muted); }
+.hw-language-toggle:has(input:checked) { border-color: var(--ring); box-shadow: 0 0 0 1px var(--ring); }
+.hw-language-toggle input { width: 14px; height: 14px; flex: 0 0 auto; margin: 0; accent-color: var(--primary); cursor: pointer; }
+.hw-language-copy { display: flex; min-width: 0; flex-direction: column; gap: 1px; }
+.hw-language-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hw-language-font { overflow: hidden; color: var(--muted-foreground); font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
 .hw-custom-text textarea { min-height: 96px; }
 .hw-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
 .hw-actions .button, .hw-step-actions .button, .hw-inline-actions .button { width: auto; }
@@ -457,8 +481,13 @@ button, input, select, textarea { font: inherit; }
   .hw-editor-footer { align-items: flex-start; flex-direction: column; }
 }
 
+@media (max-width: 900px) {
+  .hw-language-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
 @media (max-width: 560px) {
   .hw-steps { grid-template-columns: repeat(2, 1fr); }
+  .hw-language-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .hw-topline { flex-direction: column; }
   .hw-choice-grid { grid-template-columns: 1fr; }
   .hw-option { align-items: flex-start; flex-direction: column; }

@@ -1,3 +1,5 @@
+import { normalizeLanguageList } from "./hwlanguages.js"
+
 // Pure data and geometry helpers for the handwriting editor. The Rust wire
 // schema is authoritative: normalized wire coordinates are line-local with
 // positive y downward. The editor's canonical in-memory model keeps positive
@@ -72,6 +74,7 @@ export function normalizeTemplateOptions(raw = {}) {
     seed,
     text_source: textSource,
     custom_text: stringOr(source.custom_text ?? source.customText),
+    languages: normalizeLanguageList(source.languages),
   }
 }
 
@@ -260,7 +263,7 @@ export function wordSpansFor(transcript) {
   let start = -1
   let word = ""
   for (let i = 0; i <= chars.length; i++) {
-    const end = i === chars.length || chars[i] === " "
+    const end = i === chars.length || /\s/u.test(chars[i])
     if (!end && start < 0) {
       start = i
       word = ""
@@ -390,8 +393,9 @@ export function adjustLineMetrics(line, adjustments = {}) {
 }
 
 function charWeight(ch) {
-  if (ch === " ") return 0.62
+  if (/\s/u.test(ch)) return 0.62
   if (/[iltfj.,;:'!|]/u.test(ch)) return 0.58
+  if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\uFF00-\uFFEF]/u.test(ch)) return 1.55
   if (/[mwMW]/u.test(ch)) return 1.32
   if (/[A-Z0-9]/u.test(ch)) return 1.08
   return 1

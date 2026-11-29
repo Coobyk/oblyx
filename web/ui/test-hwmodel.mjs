@@ -8,6 +8,7 @@ import {
   makeLineTransform,
   moveBoundary,
   normalizeExtraction,
+  normalizeTemplateOptions,
   nudgeLine,
   proposeSegmentsForTranscript,
   segmentsShareBoundaries,
@@ -15,6 +16,7 @@ import {
   setLineTranscript,
   toSynthParams,
   toggleSegmentExcluded,
+  wordSpansFor,
 } from "./hwmodel.js"
 import {
   MockHwEngine,
@@ -23,6 +25,14 @@ import {
   createMockExtraction,
   createMockTemplateSpec,
 } from "./hwengine.js"
+import {
+  availableLanguageEntries,
+  fontAssetsForLanguages,
+  normalizeLanguageList,
+  readStoredLanguages,
+  validateLanguageConfig,
+  writeStoredLanguages,
+} from "./hwlanguages.js"
 
 const customText = "The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs, then count 0123456789 carefully.\n\nSphinx of black quartz, judge my vow! Bright vixens leap while zipped bags fly."
 const options = {
@@ -40,6 +50,50 @@ assert.equal(spec.blocks.length, 2)
 assert.ok(spec.blocks.every((block) => block.text.length > 0))
 assert.ok(spec.blocks.every((block) => block.printed_lines.length > 0))
 assert.equal(spec.pages.length, 2)
+assert.deepEqual(spec.options.languages, ["en"])
+
+assert.deepEqual(validateLanguageConfig(), [])
+const invalidLanguageErrors = validateLanguageConfig([
+  { code: "en", label: "English", fonts: ["missing-font"], available: true, mockParagraphs: [] },
+  { code: "en", label: "", fonts: [], available: true, mockParagraphs: [] },
+])
+assert.ok(invalidLanguageErrors.some((error) => error.includes("duplicate language code")))
+assert.ok(invalidLanguageErrors.some((error) => error.includes("no asset filename")))
+assert.ok(invalidLanguageErrors.some((error) => error.includes("readable label")))
+assert.deepEqual(availableLanguageEntries().map((entry) => entry.code), ["en", "de", "fr", "es", "it", "pt", "ru", "zh", "el"])
+assert.deepEqual(normalizeLanguageList(["zh", "ru", "zh", "bogus"]), ["zh", "ru"])
+assert.deepEqual(normalizeLanguageList([]), ["en"])
+assert.deepEqual(normalizeTemplateOptions({ languages: ["de", "ru", "de"] }).languages, ["de", "ru"])
+assert.deepEqual(fontAssetsForLanguages(["en", "ru", "zh"]), [
+  { name: "noto-sans", url: "fonts/noto-sans.ttf.gz" },
+  { name: "noto-sans-sc", url: "fonts/noto-sans-sc.otf.gz" },
+])
+
+const storedValues = new Map()
+const storage = {
+  getItem: (key) => storedValues.get(key) ?? null,
+  setItem: (key, value) => storedValues.set(key, value),
+}
+assert.deepEqual(writeStoredLanguages(storage, ["ru", "zh", "ru"]), ["ru", "zh"])
+assert.deepEqual(readStoredLanguages(storage), ["ru", "zh"])
+storage.setItem("oblyx.hw.languages", "not json")
+assert.equal(readStoredLanguages(storage), null)
+storage.setItem("oblyx.hw.languages", JSON.stringify(["unknown"]))
+assert.deepEqual(readStoredLanguages(storage), ["en"])
+
+await import("../www/worker.js")
+assert.equal(typeof globalThis.oblyxFrameFontInput, "function")
+const framed = globalThis.oblyxFrameFontInput("noto-sans", new Uint8Array([0, 1, 255]))
+assert.deepEqual(Array.from(framed), [
+  9, 0,
+  110, 111, 116, 111, 45, 115, 97, 110, 115,
+  0, 1, 255,
+])
+const framedView = globalThis.oblyxFrameFontInput("ab", new Uint8Array([99, 1, 2, 3, 99]).subarray(1, 4))
+assert.deepEqual(Array.from(framedView), [2, 0, 97, 98, 1, 2, 3])
+const framedUtf8Name = globalThis.oblyxFrameFontInput("é", new Uint8Array([1]))
+assert.deepEqual(Array.from(framedUtf8Name), [2, 0, 195, 169, 1])
+assert.throws(() => globalThis.oblyxFrameFontInput("", new Uint8Array([1])), /font name is empty/)
 
 const extraction = createMockExtraction(spec)
 assert.equal(extraction.version, 2)
@@ -162,6 +216,38 @@ assert.equal(roundTripped.lines[0].dy, adjusted.lines[0].dy)
 const proportional = proposeSegmentsForTranscript(roundTripped.lines[1], "abc abc")
 assert.equal(proportional.length, 7)
 assert.equal(segmentsShareBoundaries(proportional), true)
+
+const unicodeTranscript = "Привет 中文 😀"
+const unicodeChars = [...unicodeTranscript]
+const unicodeLine = { ...roundTripped.lines[1], transcript: unicodeTranscript }
+const unicodeSegments = proposeSegmentsForTranscript(unicodeLine, unicodeTranscript)
+assert.equal(unicodeSegments.length, unicodeChars.length)
+assert.deepEqual(unicodeSegments.map((segment) => segment.ch), unicodeChars)
+assert.equal(segmentsShareBoundaries(unicodeSegments), true)
+assert.deepEqual(wordSpansFor(unicodeTranscript).map((word) => word.word), ["Привет", "中文", "😀"])
+assert.equal(wordSpansFor("a\u00a0b").length, 2)
+const unicodeWire = buildAdjustedExtraction({
+  ...roundTripped,
+  lines: [{ ...unicodeLine, segments: unicodeSegments, skipped: false }],
+})
+assert.equal(unicodeWire.lines[0].transcript, unicodeTranscript)
+assert.equal(unicodeWire.lines[0].segments.at(-1).ch, "😀")
+
+const multiSpec = createMockTemplateSpec({ pages: 4, languages: ["en", "ru", "zh"] })
+assert.deepEqual(multiSpec.options.languages, ["en", "ru", "zh"])
+assert.equal(multiSpec.blocks.length, 4)
+assert.match(multiSpec.blocks[1].text, /[А-Яа-яЁё]/)
+assert.match(multiSpec.blocks[2].text, /[\u4e00-\u9fff]/)
+const multiExtraction = createMockExtraction(multiSpec)
+assert.ok(multiExtraction.lines.some((line) => /[А-Яа-яЁё]/.test(line.transcript)))
+assert.ok(multiExtraction.lines.some((line) => /[\u4e00-\u9fff]/.test(line.transcript)))
+const customChineseSpec = createMockTemplateSpec({
+  text_source: "custom",
+  custom_text: "中".repeat(700),
+  languages: ["zh"],
+})
+assert.equal(customChineseSpec.blocks.length, 3)
+assert.ok(customChineseSpec.blocks.every((block) => [...block.text].length <= 270))
 
 const guides = guideLevels(adjusted.lines[0])
 assert.equal(guides.baseline, 0)

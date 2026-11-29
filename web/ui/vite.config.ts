@@ -11,6 +11,7 @@ const runtimeTypes: Record<string, string> = {
   ".wasm": "application/wasm",
   ".svg": "image/svg+xml",
   ".woff2": "font/woff2",
+  ".gz": "application/gzip",
 }
 
 // worker.js, the wasm module, and pdf.js stay next to the Pages output.
@@ -25,6 +26,7 @@ function serveRuntime(): Plugin {
           url === "/oblyx_web.wasm" ||
           url === "/favicon.svg" ||
           url.startsWith("/assets/") ||
+          url.startsWith("/fonts/") ||
           url.startsWith("/pdfjs/")
         if (!allowed) {
           next()

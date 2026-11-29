@@ -43,10 +43,141 @@ function withInput(bytes, fn) {
   return fn(p, bytes.length);
 }
 
+function bytesView(bytes) {
+  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
+  if (ArrayBuffer.isView(bytes)) return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  throw new Error("font bytes must be an ArrayBuffer or typed array");
+}
+
+// ABI frame for oblyx_hw_font_add: u16LE UTF-8 name length, name bytes, then
+// the compressed font bytes exactly as fetched. Keeping this tiny and pure
+// makes the integration byte layout directly testable outside a worker.
+function frameFontInput(name, fontBytes) {
+  const nameBytes = enc.encode(String(name ?? ""));
+  if (!nameBytes.length) throw new Error("font name is empty");
+  if (nameBytes.length > 0xffff) throw new Error("font name is too long");
+  const bytes = bytesView(fontBytes);
+  const frame = new Uint8Array(2 + nameBytes.length + bytes.length);
+  new DataView(frame.buffer).setUint16(0, nameBytes.length, true);
+  frame.set(nameBytes, 2);
+  frame.set(bytes, 2 + nameBytes.length);
+  return frame;
+}
+
+globalThis.oblyxFrameFontInput = frameFontInput;
+
+const fontBytesCache = new Map();
+const wasmFonts = new Set();
+
+function normalizeFontAssets(raw) {
+  const assets = [];
+  for (const item of Array.isArray(raw) ? raw : []) {
+    const asset = typeof item === "string" ? { name: item } : item;
+    const name = String(asset?.name ?? "").trim();
+    if (!name) continue;
+    if (assets.some((candidate) => candidate.name === name)) continue;
+    assets.push({
+      name,
+      url: String(asset?.url ?? `fonts/${name}.ttf.gz`),
+    });
+  }
+  return assets;
+}
+
+function sameFontSet(assets) {
+  if (assets.length !== wasmFonts.size) return false;
+  return assets.every((asset) => wasmFonts.has(asset.name));
+}
+
+async function fetchFontBytes(asset) {
+  if (fontBytesCache.has(asset.url)) return fontBytesCache.get(asset.url);
+  const response = await fetch(asset.url);
+  if (!response.ok) {
+    throw new Error(`font ${asset.name} is missing at ${asset.url} (HTTP ${response.status}); font assets are not integrated yet`);
+  }
+  const bytes = await response.arrayBuffer();
+  if (!bytes.byteLength) throw new Error(`font ${asset.name} at ${asset.url} is empty`);
+  fontBytesCache.set(asset.url, bytes);
+  return bytes;
+}
+
+function requireFontExports() {
+  if (typeof W?.oblyx_hw_font_add !== "function" || typeof W?.oblyx_hw_fonts_clear !== "function") {
+    throw new Error("this wasm build does not expose oblyx_hw_font_add/oblyx_hw_fonts_clear yet");
+  }
+}
+
+async function ensureWasmFonts(rawAssets, rawLanguages = []) {
+  const assets = normalizeFontAssets(rawAssets);
+  const languages = [...new Set((Array.isArray(rawLanguages) ? rawLanguages : []).map(String))];
+  const added = [];
+  let cleared = false;
+  if (!sameFontSet(assets)) {
+    requireFontExports();
+    W.oblyx_hw_fonts_clear();
+    wasmFonts.clear();
+    cleared = true;
+    for (const asset of assets) {
+      const bytes = await fetchFontBytes(asset);
+      const frame = frameFontInput(asset.name, bytes);
+      const rc = withInput(frame, (p, n) => W.oblyx_hw_font_add(p, n));
+      if (rc !== 0) throw new Error(outText());
+      wasmFonts.add(asset.name);
+      added.push(asset.name);
+    }
+  }
+  return {
+    languages,
+    fonts: assets.map((asset) => asset.name),
+    added,
+    cleared,
+  };
+}
+
+function templateLanguages(optionsJson) {
+  try {
+    const options = JSON.parse(optionsJson || "{}");
+    return Array.isArray(options.languages) ? options.languages.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+function runHwTemplate(msg) {
+  // The wasm ABI has one output buffer. oblyx_hw_template therefore returns
+  // {"spec": <object>, "pdf_base64": <bytes>}; decode the PDF here so the
+  // UI receives the same binary buffer it would have had with a two-value ABI.
+  const optionsJson = typeof msg.optionsJson === "string" ? msg.optionsJson : "";
+  const rc = withInput(enc.encode(optionsJson), (p, n) => W.oblyx_hw_template(p, n));
+  if (rc !== 0) throw new Error(outText());
+  const envelope = JSON.parse(outText());
+  const pdf = base64Bytes(envelope.pdf_base64 || "");
+  const specJson = typeof envelope.spec === "string" ? envelope.spec : JSON.stringify(envelope.spec);
+  postMessage({ type: "hw_template_ready", pdfBuffer: pdf.buffer, specJson }, [pdf.buffer]);
+}
+
+async function handleFontedMessage(msg) {
+  if (msg.type === "hw_fonts_ensure") {
+    if (!normalizeFontAssets(msg.fonts).length) {
+      throw new Error("hw_fonts_ensure requires font asset metadata for the requested languages");
+    }
+    const result = await ensureWasmFonts(msg.fonts, msg.languages);
+    postMessage({ type: "hw_fonts_ready", ...result });
+    return;
+  }
+  const assets = normalizeFontAssets(msg.fonts);
+  if (assets.length) {
+    await ensureWasmFonts(assets, templateLanguages(msg.optionsJson));
+  } else if (!wasmFonts.size) {
+    throw new Error("hw_template requires a prior hw_fonts_ensure or font asset metadata");
+  }
+  runHwTemplate(msg);
+}
+
 async function init() {
   // Query string is the wasm hash. worker.js revalidates; the wasm file is
   // cached, so a new worker must not keep calling exports the cached module lacks.
-  const resp = await fetch("oblyx_web.wasm?v=9b6f372bdcb5");
+  const resp = await fetch("oblyx_web.wasm?v=a97ecfc3bc55");
   if (!resp.ok) throw new Error(`wasm download failed: HTTP ${resp.status}`);
   const imports = {
     oblyx: {
@@ -70,8 +201,14 @@ async function init() {
   postMessage({ type: "ready" });
 }
 
-self.onmessage = (e) => {
+function dispatchMessage(e) {
   const msg = e.data;
+  if (msg.type === "hw_fonts_ensure" || msg.type === "hw_template") {
+    handleFontedMessage(msg).catch((err) => {
+      postMessage({ type: "error", message: err && err.message ? err.message : String(err) });
+    });
+    return;
+  }
   try {
     switch (msg.type) {
       case "open": {
@@ -143,19 +280,6 @@ self.onmessage = (e) => {
         postMessage({ type: "page_image", index: msg.index, buffer: bytes.buffer }, [bytes.buffer]);
         break;
       }
-      case "hw_template": {
-        // The wasm ABI has one output buffer. oblyx_hw_template therefore returns
-        // {"spec": <object>, "pdf_base64": <bytes>}; decode the PDF here so the
-        // UI receives the same binary buffer it would have had with a two-value ABI.
-        const optionsJson = typeof msg.optionsJson === "string" ? msg.optionsJson : "";
-        const rc = withInput(enc.encode(optionsJson), (p, n) => W.oblyx_hw_template(p, n));
-        if (rc !== 0) throw new Error(outText());
-        const envelope = JSON.parse(outText());
-        const pdf = base64Bytes(envelope.pdf_base64 || "");
-        const specJson = typeof envelope.spec === "string" ? envelope.spec : JSON.stringify(envelope.spec);
-        postMessage({ type: "hw_template_ready", pdfBuffer: pdf.buffer, specJson }, [pdf.buffer]);
-        break;
-      }
       case "hw_extract": {
         const specJson = typeof msg.specJson === "string" && msg.specJson.trim() ? msg.specJson : "null";
         const rc = withInput(enc.encode(specJson), (p, n) => W.oblyx_hw_extract(p, n));
@@ -215,6 +339,9 @@ self.onmessage = (e) => {
   } catch (err) {
     postMessage({ type: "error", message: err && err.message ? err.message : String(err) });
   }
-};
+}
 
-init().catch((err) => postMessage({ type: "error", message: err.message }));
+if (typeof self !== "undefined" && typeof self.importScripts === "function") {
+  self.onmessage = dispatchMessage;
+  init().catch((err) => postMessage({ type: "error", message: err.message }));
+}

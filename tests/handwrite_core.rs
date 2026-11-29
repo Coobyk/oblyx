@@ -1,9 +1,17 @@
 use anyhow::Result;
 use oblyx::doc::{Document, Item, Page, Stroke};
 use oblyx::handwrite::{
-    ExtractionResult, Profile, SynthParams, TemplateSpec, compile_profile, extract_json,
-    preview_svg, segment_line_json, synthesize, template_pdf,
+    ExtractionResult, HAN_FONT_NAME, LATIN_FONT_NAME, Profile, SynthParams, TemplateFont,
+    TemplateSpec, compile_profile, extract_json, preview_svg, segment_line_json, synthesize,
+    template_pdf,
 };
+
+const LATIN_FONT: &[u8] = include_bytes!("../web/www/fonts/noto-sans.ttf.gz");
+const HAN_FONT: &[u8] = include_bytes!("../web/www/fonts/noto-sans-sc.otf.gz");
+
+fn template_fonts() -> [TemplateFont<'static>; 2] {
+    [(LATIN_FONT_NAME, LATIN_FONT), (HAN_FONT_NAME, HAN_FONT)]
+}
 
 fn ink(points: Vec<[f32; 2]>, width: f32) -> Item {
     Item::Stroke(Stroke {
@@ -22,62 +30,6 @@ fn advance(ch: char, xh: f32) -> f32 {
         c if c.is_uppercase() || c.is_numeric() => xh * 0.78,
         _ => xh * 0.68,
     }
-}
-
-fn parse_pdf_literal_strings(pdf: &[u8]) -> Vec<Vec<u8>> {
-    let mut strings = Vec::new();
-    let mut i = 0;
-    while i < pdf.len() {
-        if pdf[i] != b'(' {
-            i += 1;
-            continue;
-        }
-        i += 1;
-        let mut depth = 1usize;
-        let mut current = Vec::new();
-        while i < pdf.len() && depth > 0 {
-            match pdf[i] {
-                b'\\' if i + 1 < pdf.len() => {
-                    i += 1;
-                    let escaped = pdf[i];
-                    if (b'0'..=b'7').contains(&escaped) {
-                        let mut value = u16::from(escaped - b'0');
-                        let mut digits = 1;
-                        while digits < 3 && i + 1 < pdf.len() && (b'0'..=b'7').contains(&pdf[i + 1])
-                        {
-                            i += 1;
-                            value = value * 8 + u16::from(pdf[i] - b'0');
-                            digits += 1;
-                        }
-                        current.push(value as u8);
-                    } else {
-                        current.push(match escaped {
-                            b'n' => b'\n',
-                            b'r' => b'\r',
-                            b't' => b'\t',
-                            b'b' => 0x08,
-                            b'f' => 0x0c,
-                            other => other,
-                        });
-                    }
-                }
-                b'(' => {
-                    depth += 1;
-                    current.push(pdf[i]);
-                }
-                b')' => {
-                    depth -= 1;
-                    if depth > 0 {
-                        current.push(pdf[i]);
-                    }
-                }
-                byte => current.push(byte),
-            }
-            i += 1;
-        }
-        strings.push(current);
-    }
-    strings
 }
 
 /// Draw deterministic natural-ish prose ink: one continuous squiggle per word,
@@ -202,7 +154,7 @@ fn compile_fake_profile() -> Result<(String, Profile)> {
 
 #[test]
 fn template_pdf_api_returns_v2_pdf_and_spec_json() -> Result<()> {
-    let (pdf, spec_json) = template_pdf("")?;
+    let (pdf, spec_json) = template_pdf("", &template_fonts())?;
     assert!(pdf.starts_with(b"%PDF-"));
     let pdf_text = String::from_utf8_lossy(&pdf);
     assert!(pdf_text.contains("/MediaBox [0 0 612 792]"));
@@ -216,14 +168,14 @@ fn template_pdf_api_returns_v2_pdf_and_spec_json() -> Result<()> {
 }
 
 #[test]
-fn custom_template_pdf_encodes_cp1252_and_preserves_unicode_spec() -> Result<()> {
+fn custom_template_pdf_uses_outlines_and_preserves_unicode_spec() -> Result<()> {
     let text = "ä ö ü Ä Ö Ü ß à â ç é è ê ë î ï ô ù û ü ÿ œ æ — français";
     let options = serde_json::json!({
         "pages": 1,
         "text_source": "custom",
         "custom_text": text,
     });
-    let (pdf, spec_json) = template_pdf(&options.to_string())?;
+    let (pdf, spec_json) = template_pdf(&options.to_string(), &template_fonts())?;
     let spec: TemplateSpec = serde_json::from_str(&spec_json)?;
     assert_eq!(spec.blocks[0].text, text);
     assert!(
@@ -231,39 +183,63 @@ fn custom_template_pdf_encodes_cp1252_and_preserves_unicode_spec() -> Result<()>
         "spec JSON lost exact Unicode text"
     );
     assert_eq!(spec.blocks[0].printed_lines.join(" "), text);
+    assert!(spec.warnings.is_empty(), "{:?}", spec.warnings);
 
     let pdf_text = String::from_utf8_lossy(&pdf);
-    let literals = parse_pdf_literal_strings(&pdf);
-    assert!(pdf_text.contains("/WinAnsiEncoding"));
-    for (ch, byte) in [
-        ('ä', 0xe4u8),
-        ('ö', 0xf6),
-        ('ü', 0xfc),
-        ('Ä', 0xc4),
-        ('Ö', 0xd6),
-        ('Ü', 0xdc),
-        ('ß', 0xdf),
-        ('ç', 0xe7),
-        ('é', 0xe9),
-        ('à', 0xe0),
-        ('œ', 0x9c),
-        ('æ', 0xe6),
-        ('—', 0x97),
-    ] {
-        let escape = format!("\\{byte:03o}");
-        assert!(
-            pdf_text.contains(&escape),
-            "PDF is missing cp1252 escape {escape} for {ch}"
-        );
-        assert!(
-            literals.iter().any(|literal| literal.contains(&byte)),
-            "parsed PDF literal is missing cp1252 byte 0x{byte:02x} for {ch}"
-        );
-    }
+    assert!(
+        !pdf_text.contains("/Font"),
+        "outline PDF references a font object"
+    );
+    assert!(!pdf_text.contains("/WinAnsiEncoding"));
+    assert!(pdf_text.contains(" cm\n"), "missing glyph transform");
+    assert!(pdf_text.contains(" m\n"), "missing PDF path move operator");
+    assert!(pdf_text.contains(" c\n"), "missing PDF cubic operator");
+    assert!(pdf_text.contains("f\nQ"), "missing filled glyph path");
     assert!(
         !pdf.windows(2).any(|w| w == "ä".as_bytes()),
-        "PDF contains raw UTF-8 instead of a WinAnsi-encoded literal"
+        "PDF contains raw UTF-8 text instead of glyph outlines"
     );
+    Ok(())
+}
+
+#[test]
+fn multi_language_template_generates_valid_pdf_and_language_spec() -> Result<()> {
+    let options = serde_json::json!({
+        "pages": 4,
+        "seed": 9,
+        "languages": ["en", "de", "ru", "zh"],
+    });
+    let (pdf, spec_json) = template_pdf(&options.to_string(), &template_fonts())?;
+    assert!(pdf.starts_with(b"%PDF-"));
+    let pdf_text = String::from_utf8_lossy(&pdf);
+    assert_eq!(pdf_text.matches("/MediaBox [0 0 612 792]").count(), 4);
+    assert!(!pdf_text.contains("/Font"));
+
+    let spec: TemplateSpec = serde_json::from_str(&spec_json)?;
+    assert_eq!(spec.pages.len(), 4);
+    assert_eq!(spec.blocks.len(), 4);
+    assert_eq!(
+        spec.options.languages,
+        vec![
+            "en".to_string(),
+            "de".to_string(),
+            "ru".to_string(),
+            "zh".to_string()
+        ]
+    );
+    assert_eq!(
+        spec.blocks
+            .iter()
+            .map(|block| block.language.as_str())
+            .collect::<Vec<_>>(),
+        vec!["en", "de", "ru", "zh"]
+    );
+    assert!(
+        spec.blocks
+            .iter()
+            .all(|block| !block.printed_lines.is_empty())
+    );
+    assert!(spec.warnings.is_empty(), "{:?}", spec.warnings);
     Ok(())
 }
 
@@ -438,7 +414,7 @@ fn accented_freeform_end_to_end_extract_compile_and_synthesize() -> Result<()> {
 #[test]
 fn spec_prefills_page_block_transcripts_without_segmenting() -> Result<()> {
     let options = serde_json::json!({"pages": 1, "seed": serde_json::Value::Null});
-    let (_pdf, spec_json) = template_pdf(&options.to_string())?;
+    let (_pdf, spec_json) = template_pdf(&options.to_string(), &template_fonts())?;
     let spec: TemplateSpec = serde_json::from_str(&spec_json)?;
     let words: Vec<&str> = spec.blocks[0].text.split_whitespace().collect();
     let mut page = Page {

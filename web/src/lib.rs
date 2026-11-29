@@ -87,6 +87,8 @@ thread_local! {
     static DECODED_PAGES: RefCell<Option<Rc<Vec<Page>>>> = const { RefCell::new(None) };
     /// Latest compiled handwriting profile JSON, retained for preview/export.
     static HW_PROFILE: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Runtime template fonts as `(name, possibly-gzipped font bytes)`.
+    static HW_FONTS: RefCell<Vec<(String, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn set_out(bytes: Vec<u8>) -> i32 {
@@ -498,19 +500,80 @@ fn input_text(ptr: *mut u8, len: usize, label: &str) -> Result<String, String> {
     String::from_utf8(take_input(ptr, len)).map_err(|e| format!("{label} is not UTF-8: {e}"))
 }
 
+/// Add one runtime font for handwriting-template generation. Input frame:
+/// `[u16LE name_len][name UTF-8][font bytes]`. Font bytes may be gzip-compressed.
+/// Calling this again with the same name replaces that font; fonts persist in
+/// the wasm session until `oblyx_hw_fonts_clear`.
+#[unsafe(no_mangle)]
+pub extern "C" fn oblyx_hw_font_add(ptr: *mut u8, len: usize) -> i32 {
+    let frame = take_input(ptr, len);
+    if frame.len() < 2 {
+        return fail("font frame is too short: missing u16 name length".into());
+    }
+    let name_len = usize::from(u16::from_le_bytes([frame[0], frame[1]]));
+    if name_len == 0 {
+        return fail("font name must not be empty".into());
+    }
+    if frame.len() < 2 + name_len {
+        return fail(format!(
+            "font frame is too short: name length {name_len}, frame length {}",
+            frame.len()
+        ));
+    }
+    let name = match std::str::from_utf8(&frame[2..2 + name_len]) {
+        Ok(name) => name.trim().to_string(),
+        Err(e) => return fail(format!("font name is not UTF-8: {e}")),
+    };
+    if name.is_empty() {
+        return fail("font name must not be empty".into());
+    }
+    let bytes = frame[2 + name_len..].to_vec();
+    if bytes.is_empty() {
+        return fail(format!("font '{name}' has no bytes"));
+    }
+    HW_FONTS.with(|fonts| {
+        let mut fonts = fonts.borrow_mut();
+        if let Some((_, existing)) = fonts
+            .iter_mut()
+            .find(|(existing_name, _)| *existing_name == name)
+        {
+            *existing = bytes;
+        } else {
+            fonts.push((name, bytes));
+        }
+    });
+    set_out(Vec::new())
+}
+
+/// Drop all runtime fonts added with `oblyx_hw_font_add`.
+#[unsafe(no_mangle)]
+pub extern "C" fn oblyx_hw_fonts_clear() -> i32 {
+    HW_FONTS.with(|fonts| fonts.borrow_mut().clear());
+    set_out(Vec::new())
+}
+
 /// Generate a handwriting capture template. Input is the template options
-/// JSON string (empty or null selects defaults). OUT is one JSON envelope
-/// whose `spec` member is the spec object itself and whose `pdf_base64`
-/// member carries the PDF bytes. The single-buffer ABI cannot return two
-/// unrelated byte strings, so base64 is the least surprising envelope;
-/// worker.js decodes it before transferring the PDF to the UI.
+/// JSON string (empty or null selects defaults). Fonts added with
+/// `oblyx_hw_font_add` are used for outline extraction and measured wrapping.
+/// OUT is one JSON envelope whose `spec` member is the spec object itself and
+/// whose `pdf_base64` member carries the PDF bytes. The single-buffer ABI
+/// cannot return two unrelated byte strings, so base64 is the least surprising
+/// envelope; worker.js decodes it before transferring the PDF to the UI.
 #[unsafe(no_mangle)]
 pub extern "C" fn oblyx_hw_template(ptr: *mut u8, len: usize) -> i32 {
     let options_json = match input_text(ptr, len, "template options") {
         Ok(s) => s,
         Err(e) => return fail(e),
     };
-    match template_pdf(&options_json) {
+    let result = HW_FONTS.with(|fonts| {
+        let fonts = fonts.borrow();
+        let font_refs: Vec<(&str, &[u8])> = fonts
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+            .collect();
+        template_pdf(&options_json, &font_refs)
+    });
+    match result {
         Ok((pdf, spec)) => {
             let pdf64 = base64::engine::general_purpose::STANDARD.encode(pdf);
             set_out(format!("{{\"spec\":{spec},\"pdf_base64\":\"{pdf64}\"}}").into_bytes())
