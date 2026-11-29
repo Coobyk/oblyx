@@ -1,1 +1,7 @@
-*.js linguist-generated
+# GitHub linguist: vendored runtime libraries and generated build output
+# are not project source. pdf.js is shipped so the web app can rasterize
+# PDF backgrounds fully offline; web/www/assets is vite build output.
+web/www/pdfjs/** linguist-vendored
+web/www/assets/** linguist-generated
+web/www/oblyx_web.wasm linguist-generated
+web/ui/package-lock.json linguist-generated
