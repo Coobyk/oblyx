@@ -234,11 +234,11 @@ pub fn collect_inputs(inputs: &[PathBuf]) -> Result<Vec<InputFile>> {
         } else if is_zip(input) {
             collect_zip(input, &mut files)?;
         } else {
-            bail!("{}: not a .goodnotes or .zip file", input.display());
+            bail!("{}: not a .goodnotes, .ntb or .zip file", input.display());
         }
     }
     if files.is_empty() {
-        bail!("no .goodnotes files found in the given inputs");
+        bail!("no .goodnotes or .ntb files found in the given inputs");
     }
     files.sort();
     files.dedup();
@@ -383,7 +383,6 @@ impl ConvertOptions {
         Ok(())
     }
 }
-
 
 /// Snap a colour to pure black when it is a near-neutral dark shade. The
 /// GoodNotes "black" pen is a warm dark brown (`#1e1b1b`); the small

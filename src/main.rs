@@ -15,14 +15,14 @@ use oblyx::mem::{JobLimiter, MemBudget};
 #[command(
     name = "oblyx",
     version,
-    about = "Convert GoodNotes .goodnotes archives to SVG, PDF and PNG"
+    about = "Convert GoodNotes .goodnotes and Notability .ntb notebooks to SVG, PNG, PDF, .goodnotes, or .ntb"
 )]
 struct Args {
-    /// .goodnotes files, zip archives of notebooks, or directories to scan recursively
+    /// .goodnotes/.ntb notebooks, .zip archives containing notebooks, or directories to scan recursively
     #[arg(required = true, value_name = "INPUT")]
     inputs: Vec<PathBuf>,
 
-    /// Output format(s): svg, png, pdf, or all (comma-separated)
+    /// Output format(s): svg, png, pdf, goodnotes, ntb, or all (comma-separated; all = svg,png,pdf)
     #[arg(short, long, default_value = "svg")]
     format: String,
 

@@ -1078,8 +1078,11 @@ fn parse_block(b: &Buf, tp: usize, fields: &[u16]) -> Result<NtbBlock> {
     } else {
         None
     };
-    let text = read_string(b, tp, field(BLOCK_F13_STRING))?
-        .or(read_string(b, tp, field(BLOCK_F12_STRING))?);
+    let text = read_string(b, tp, field(BLOCK_F13_STRING))?.or(read_string(
+        b,
+        tp,
+        field(BLOCK_F12_STRING),
+    )?);
     Ok(NtbBlock {
         page,
         kind,
@@ -1934,7 +1937,7 @@ pub fn paginate(doc: &NtbDocument, page_h: f32) -> Vec<NtbPage> {
     let a4 = || NtbPage {
         strokes: Vec::new(),
         shapes: Vec::new(),
-            blocks: Vec::new(),
+        blocks: Vec::new(),
         width: NTB_PAGE_W,
         height: if page_h > 0.0 { page_h } else { NTB_PAGE_H },
         asset_hash: None,
@@ -2036,7 +2039,7 @@ fn paginate_by_page_id(doc: &NtbDocument, fallback_h: f32) -> Vec<NtbPage> {
             NtbPage {
                 strokes: Vec::new(),
                 shapes: Vec::new(),
-            blocks: Vec::new(),
+                blocks: Vec::new(),
                 width: w,
                 height: h,
                 asset_hash: def.asset_hash,
@@ -2052,7 +2055,7 @@ fn paginate_by_page_id(doc: &NtbDocument, fallback_h: f32) -> Vec<NtbPage> {
             NtbPage {
                 strokes: Vec::new(),
                 shapes: Vec::new(),
-            blocks: Vec::new(),
+                blocks: Vec::new(),
                 width: a4_dims.0,
                 height: a4_dims.1,
                 asset_hash: None,
@@ -2070,7 +2073,7 @@ fn paginate_by_page_id(doc: &NtbDocument, fallback_h: f32) -> Vec<NtbPage> {
             NtbPage {
                 strokes: Vec::new(),
                 shapes: Vec::new(),
-            blocks: Vec::new(),
+                blocks: Vec::new(),
                 width: a4_dims.0,
                 height: a4_dims.1,
                 asset_hash: None,
@@ -2088,7 +2091,7 @@ fn paginate_by_page_id(doc: &NtbDocument, fallback_h: f32) -> Vec<NtbPage> {
             NtbPage {
                 strokes: Vec::new(),
                 shapes: Vec::new(),
-            blocks: Vec::new(),
+                blocks: Vec::new(),
                 width: a4_dims.0,
                 height: a4_dims.1,
                 asset_hash: None,
@@ -2243,9 +2246,11 @@ pub fn to_pages(doc: &NtbDocument, page_h: f32) -> Vec<Page> {
                 })
                 .collect();
             items.extend(np.shapes.iter().map(shape_to_item));
-            items.extend(np.blocks.iter().filter_map(|b| {
-                block_to_item(b, &mut text_state, &doc.note_text)
-            }));
+            items.extend(
+                np.blocks
+                    .iter()
+                    .filter_map(|b| block_to_item(b, &mut text_state, &doc.note_text)),
+            );
             // Notability's default paper style is an 18 pt grid. Pages that
             // carry no PDF/image background get the grid drawn as coloured
             // rects (Item::Background), matching the GT exports' built-in

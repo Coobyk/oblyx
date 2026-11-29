@@ -26,7 +26,7 @@ fn decode_jpeg(bytes: &[u8]) -> Option<RgbaImage> {
     let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
     match format {
         jpeg_decoder::PixelFormat::RGB24 => {
-            for px in raw.chunks_exact(3) {
+            for px in raw.as_chunks::<3>().0 {
                 rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
         }
@@ -36,7 +36,7 @@ fn decode_jpeg(bytes: &[u8]) -> Option<RgbaImage> {
             }
         }
         _ => {
-            for px in raw.chunks_exact(4) {
+            for px in raw.as_chunks::<4>().0 {
                 let (c0, c1, c2, k) = (px[0] as u32, px[1] as u32, px[2] as u32, px[3] as u32);
                 rgba.push((c0 * k / 255) as u8);
                 rgba.push((c1 * k / 255) as u8);
@@ -64,7 +64,7 @@ fn decode_png(bytes: &[u8]) -> Option<RgbaImage> {
     let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
     match ct {
         png::ColorType::Rgb => {
-            for px in buf.chunks_exact(3) {
+            for px in buf.as_chunks::<3>().0 {
                 rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
         }
@@ -77,7 +77,7 @@ fn decode_png(bytes: &[u8]) -> Option<RgbaImage> {
             }
         }
         png::ColorType::GrayscaleAlpha => {
-            for px in buf.chunks_exact(2) {
+            for px in buf.as_chunks::<2>().0 {
                 rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
             }
         }
@@ -583,7 +583,7 @@ pub fn page_to_jpeg(page: &Page, doc: &Document, scale: f32, quality: u8) -> Res
     let (w, h) = (pm.width(), pm.height());
     let rgba = pm.data();
     let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         rgb.extend_from_slice(&px[..3]);
     }
     let w16 = u16::try_from(w).context("page too wide for JPEG")?;

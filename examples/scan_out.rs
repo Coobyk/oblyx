@@ -19,5 +19,7 @@ fn main() {
     }
     let mut v: Vec<_> = colors.into_iter().collect();
     v.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-    for (c, n) in v.iter().take(8) { println!("{c} x{n}"); }
+    for (c, n) in v.iter().take(8) {
+        println!("{c} x{n}");
+    }
 }

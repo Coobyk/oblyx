@@ -50,7 +50,10 @@ fn regen() {
             .collect();
         match oblyx::ntb_write::write_ntb_to_vec(&pages, &doc, &name) {
             Ok(ntb) => {
-                std::fs::File::create(&out).unwrap().write_all(&ntb).unwrap();
+                std::fs::File::create(&out)
+                    .unwrap()
+                    .write_all(&ntb)
+                    .unwrap();
             }
             Err(e) => eprintln!("FAIL {}: {}", name, e),
         }

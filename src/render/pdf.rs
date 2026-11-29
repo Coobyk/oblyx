@@ -80,7 +80,7 @@ fn prepare_image(bytes: &[u8]) -> Option<(u32, u32, bool, Vec<u8>)> {
                 let mut dec = jpeg_decoder::Decoder::new(Cursor::new(bytes));
                 let raw = dec.decode().ok()?;
                 let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-                for px in raw.chunks_exact(4) {
+                for px in raw.as_chunks::<4>().0 {
                     let k = px[3] as u32;
                     rgb.push((px[0] as u32 * k / 255) as u8);
                     rgb.push((px[1] as u32 * k / 255) as u8);
@@ -93,7 +93,7 @@ fn prepare_image(bytes: &[u8]) -> Option<(u32, u32, bool, Vec<u8>)> {
     } else if let Some((w, h, rgba)) = decode_rgba_image(bytes) {
         // PNG/WebP/other rasters: composite over white, re-encode as JPEG.
         let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-        for px in rgba.chunks_exact(4) {
+        for px in rgba.as_chunks::<4>().0 {
             let a = px[3] as u32;
             let inv = 255 - a;
             rgb.push(((px[0] as u32 * a + 255 * inv) / 255) as u8);
@@ -316,8 +316,8 @@ fn page_content(page: &Page, ctx: &Ctx) -> String {
                 if alpha < 0.95 && ctx.gs_obj.contains_key(&stroke_gs_key(alpha)) {
                     let _ = writeln!(s, "/GS{} gs", stroke_gs_key(alpha));
                 }
-                for c in 0..3 {
-                    num(&mut s, st.rgba[c].clamp(0.0, 1.0));
+                for &c in &st.rgba[..3] {
+                    num(&mut s, c.clamp(0.0, 1.0));
                     s.push(' ');
                 }
                 s.push_str("RG\n");
@@ -383,8 +383,8 @@ fn page_content(page: &Page, ctx: &Ctx) -> String {
             }
             Item::Sticky(st) => {
                 s.push_str("q\n");
-                for c in 0..3 {
-                    num(&mut s, st.rgb[c].clamp(0.0, 1.0));
+                for &c in &st.rgb {
+                    num(&mut s, c.clamp(0.0, 1.0));
                     s.push(' ');
                 }
                 s.push_str("rg\n");
@@ -399,8 +399,8 @@ fn page_content(page: &Page, ctx: &Ctx) -> String {
             }
             Item::Text(t) => {
                 s.push_str("q\n");
-                for c in 0..3 {
-                    num(&mut s, t.rgb[c]);
+                for &c in &t.rgb {
+                    num(&mut s, c);
                     s.push(' ');
                 }
                 s.push_str("rg\nBT\n");
@@ -437,8 +437,8 @@ fn page_content(page: &Page, ctx: &Ctx) -> String {
                 if sh.fill[3] >= 0.004 {
                     s.push_str("q\n");
                     gs_emitted(&mut s, sh.fill[3], ctx);
-                    for c in 0..3 {
-                        num(&mut s, sh.fill[c].clamp(0.0, 1.0));
+                    for &c in &sh.fill[..3] {
+                        num(&mut s, c.clamp(0.0, 1.0));
                         s.push(' ');
                     }
                     s.push_str("rg\n");
@@ -448,8 +448,8 @@ fn page_content(page: &Page, ctx: &Ctx) -> String {
                 if sh.stroke[3] >= 0.004 && sh.width > 0.0 {
                     s.push_str("q\n");
                     gs_emitted(&mut s, sh.stroke[3], ctx);
-                    for c in 0..3 {
-                        num(&mut s, sh.stroke[c].clamp(0.0, 1.0));
+                    for &c in &sh.stroke[..3] {
+                        num(&mut s, c.clamp(0.0, 1.0));
                         s.push(' ');
                     }
                     s.push_str("RG\n");
@@ -471,8 +471,8 @@ fn page_content(page: &Page, ctx: &Ctx) -> String {
                 if p.points.len() >= 2 && p.width > 0.0 {
                     s.push_str("q\n");
                     gs_emitted(&mut s, p.rgba[3], ctx);
-                    for c in 0..3 {
-                        num(&mut s, p.rgba[c].clamp(0.0, 1.0));
+                    for &c in &p.rgba[..3] {
+                        num(&mut s, c.clamp(0.0, 1.0));
                         s.push(' ');
                     }
                     s.push_str("RG\n");
@@ -483,8 +483,8 @@ fn page_content(page: &Page, ctx: &Ctx) -> String {
                 }
                 if let Some(head) = p.head {
                     s.push_str("q\n");
-                    for c in 0..3 {
-                        num(&mut s, p.rgba[c].clamp(0.0, 1.0));
+                    for &c in &p.rgba[..3] {
+                        num(&mut s, c.clamp(0.0, 1.0));
                         s.push(' ');
                     }
                     s.push_str("rg\n");
@@ -496,13 +496,13 @@ fn page_content(page: &Page, ctx: &Ctx) -> String {
                 if fp.rgba[3] >= 0.004 {
                     s.push_str("q\n");
                     gs_emitted(&mut s, fp.rgba[3], ctx);
-                    for c in 0..3 {
-                        num(&mut s, fp.rgba[c].clamp(0.0, 1.0));
+                    for &c in &fp.rgba[..3] {
+                        num(&mut s, c.clamp(0.0, 1.0));
                         s.push(' ');
                     }
                     s.push_str("rg\n");
-                    for c in 0..3 {
-                        num(&mut s, fp.rgba[c].clamp(0.0, 1.0));
+                    for &c in &fp.rgba[..3] {
+                        num(&mut s, c.clamp(0.0, 1.0));
                         s.push(' ');
                     }
                     s.push_str("RG\n2 w\n1 J\n1 j\n");

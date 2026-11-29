@@ -19,8 +19,12 @@ fn main() {
     let doc = oblyx::ntb::open(p).unwrap();
     for s in &doc.strokes {
         if s.tool == Some(2) {
-            println!("HL width={} pts={} points={:?}", s.width, s.point_count,
-                s.points.iter().take(6).collect::<Vec<_>>());
+            println!(
+                "HL width={} pts={} points={:?}",
+                s.width,
+                s.point_count,
+                s.points.iter().take(6).collect::<Vec<_>>()
+            );
         }
     }
 }

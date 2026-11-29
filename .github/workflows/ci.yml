@@ -1,14 +1,17 @@
 # Desktop binaries (CLI + GUI) for Linux / macOS / Windows, plus Pages deploy.
+# - pull_request to main: fmt + clippy + test checks only
 # - push to main: semver release (latest tag + patch bump, floor = Cargo.toml
 #   version); the version job commits the bump to main before tagging
 # - tag v*: release that version + AUR publish
-# - workflow_dispatch: Pages deploy only
+# - workflow_dispatch: fmt + clippy + test checks + Pages deploy only
 name: CI
 
 on:
   push:
     branches: [main]
     tags: ["v*"]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
@@ -16,8 +19,38 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  check:
+    name: fmt + clippy + test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: check
+          cache-targets: true
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --workspace --all-targets
+
   version:
     name: resolve version
+    needs: check
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -82,7 +115,7 @@ jobs:
   desktop:
     name: desktop (${{ matrix.name }})
     needs: version
-    if: needs.version.outputs.needed == 'true'
+    if: github.event_name == 'push' && needs.version.outputs.needed == 'true'
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -194,6 +227,7 @@ jobs:
 
   pages:
     name: deploy pages
+    needs: check
     runs-on: ubuntu-latest
     # Skip Pages deploy on version tags; those are for desktop releases.
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')

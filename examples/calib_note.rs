@@ -4,7 +4,7 @@ use std::io::Write;
 
 fn line(x0: f32, y0: f32, x1: f32, y1: f32, width: f32, rgba: [f32; 4]) -> Item {
     Item::Stroke(Stroke {
-        points: vec![[x0, y0], [(x0+x1)/2.0, (y0+y1)/2.0], [x1, y1]],
+        points: vec![[x0, y0], [(x0 + x1) / 2.0, (y0 + y1) / 2.0], [x1, y1]],
         width,
         rgba,
         dash: None,
@@ -15,7 +15,10 @@ fn line(x0: f32, y0: f32, x1: f32, y1: f32, width: f32, rgba: [f32; 4]) -> Item 
 fn rect(x: f32, y: f32, w: f32, h: f32, fill: [f32; 4]) -> Item {
     Item::Shape(ShapeEl {
         kind: ShapeKind::Rect,
-        x, y, w, h,
+        x,
+        y,
+        w,
+        h,
         points: vec![],
         rotation: 0.0,
         fill,
@@ -34,7 +37,13 @@ fn scribble(x: f32, y: f32, rgba: [f32; 4]) -> Item {
     for i in 0..=12 {
         pts.push([x + i as f32 * 10.0, y + if i % 2 == 0 { 0.0 } else { 40.0 }]);
     }
-    Item::Stroke(Stroke { points: pts, width: 1.5, rgba, dash: None, parented: false })
+    Item::Stroke(Stroke {
+        points: pts,
+        width: 1.5,
+        rgba,
+        dash: None,
+        parented: false,
+    })
 }
 
 fn main() {
@@ -89,6 +98,9 @@ fn main() {
     let doc = Document::empty();
     let pages = vec![Page::new("p0", items)];
     let ntb = oblyx::ntb_write::write_ntb_to_vec(&pages, &doc, "CalibW").unwrap();
-    std::fs::File::create("/tmp/calibw.ntb").unwrap().write_all(&ntb).unwrap();
+    std::fs::File::create("/tmp/calibw.ntb")
+        .unwrap()
+        .write_all(&ntb)
+        .unwrap();
     println!("wrote /tmp/calibw.ntb ({} bytes)", ntb.len());
 }

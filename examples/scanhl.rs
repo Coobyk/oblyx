@@ -6,8 +6,10 @@ fn main() {
     let mut hl = 0usize;
     for p in &pages {
         for item in &p.items {
-            if let oblyx::doc::Item::Stroke(s) = item {
-                if s.rgba[3] < 0.99 { hl += 1; }
+            if let oblyx::doc::Item::Stroke(s) = item
+                && s.rgba[3] < 0.99
+            {
+                hl += 1;
             }
         }
     }

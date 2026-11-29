@@ -263,7 +263,8 @@ impl Fb {
     fn write_struct_vector(&mut self, data: &[u8], elem_size: usize) -> usize {
         self.align(4);
         let pos = self.buf.len();
-        self.buf.extend_from_slice(&((data.len() / elem_size) as u32).to_le_bytes());
+        self.buf
+            .extend_from_slice(&((data.len() / elem_size) as u32).to_le_bytes());
         self.buf.extend_from_slice(data);
         pos
     }
@@ -379,10 +380,7 @@ fn build_path_stream(points: &[[f32; 2]], smooth: bool) -> Vec<u8> {
         // `pts` is never empty here (points is non-empty), but simplify can
         // still collapse everything to one point — emit a sub-pixel segment
         // rather than a moveto-only (zero-extent) path.
-        let end = pts
-            .get(1)
-            .copied()
-            .unwrap_or([anchor[0] + 0.05, anchor[1]]);
+        let end = pts.get(1).copied().unwrap_or([anchor[0] + 0.05, anchor[1]]);
         let mut stream = Vec::with_capacity(3 + 2 * 15);
         stream.push(1);
         stream.extend_from_slice(&2u16.to_le_bytes());
@@ -701,7 +699,7 @@ fn write_create_block(
     y: f32,
     w: f32,
     h: f32,
-    image: Option<(&[u8; 64], &str, &str, Option<(f32, f32)>, u32)>,
+    image: Option<&BlockImage>,
 ) -> usize {
     let op = write_op_table(fb, entity, ts_us, PT_CREATE_BLOCK);
     let mut fields = vec![
@@ -714,22 +712,22 @@ fn write_create_block(
         fields.push((10, FieldVal::Inline(vec![0; 4]))); // ImageAsset placeholder
     }
     let payload = fb.write_table(&fields);
-    if let Some((hash, file_name, mime, dims, size)) = image {
+    if let Some(image) = image {
         // FlatBuffers uoffsets must point forward: write the ImageAsset
         // table first, then AssetMetadata after it, then patch.
         let mut img_fields = vec![(0, FieldVal::Inline(vec![0; 4]))];
-        if let Some((iw, ih)) = dims {
+        if let Some((iw, ih)) = image.dims {
             img_fields.push((1, FieldVal::Inline(sf_xy(iw, ih))));
         }
         let img = fb.write_table(&img_fields);
         let meta = fb.write_table(&[
-            (0, FieldVal::Inline(hash.to_vec())),
+            (0, FieldVal::Inline(image.hash.to_vec())),
             (1, FieldVal::Inline(vec![0; 4])),
             (2, FieldVal::Inline(vec![0; 4])),
-            (3, FieldVal::Inline(size.to_le_bytes().to_vec())),
+            (3, FieldVal::Inline(image.size.to_le_bytes().to_vec())),
         ]);
-        let fname_pos = write_string(fb, file_name);
-        let mime_pos = write_string(fb, mime);
+        let fname_pos = write_string(fb, &image.file_name);
+        let mime_pos = write_string(fb, image.mime);
         fb.patch_uoffset(meta, 1, fname_pos);
         fb.patch_uoffset(meta, 2, mime_pos);
         fb.patch_uoffset(img, 0, meta);
@@ -827,6 +825,7 @@ fn write_modify_style(
 /// f2 rotation f32, f4 defType u8 (1=Line, 2=Polygon, 3=NormalShape),
 /// f5 → definition table, f9 stroke colour gf, f10 border width f32,
 /// f11 fill colour gf.
+#[allow(clippy::too_many_arguments)]
 fn write_create_shape(
     fb: &mut Fb,
     entity: (u16, u32),
@@ -909,7 +908,7 @@ fn sniff_image_dims(bytes: &[u8]) -> Option<(f32, f32)> {
             let h = 1 + (bytes[27] as u32 | (bytes[28] as u32) << 8 | (bytes[29] as u32) << 16);
             return Some((w as f32, h as f32));
         }
-        if &bytes[12..16] == b"VP8 " && &bytes[23..26] == [0x9d, 0x01, 0x2a] {
+        if &bytes[12..16] == b"VP8 " && bytes[23..26] == [0x9d, 0x01, 0x2a] {
             let w = u16::from_le_bytes(bytes[26..28].try_into().ok()?) & 0x3fff;
             let h = u16::from_le_bytes(bytes[28..30].try_into().ok()?) & 0x3fff;
             return Some((w as f32, h as f32));
@@ -999,8 +998,7 @@ fn write_create_page(
         // and `totalPageCount >= pageOffset + pagesConsumed`.
         let needed_boxes = (bg_info.page_offset + page_count) as usize;
         let total_pages = (bg_info.boxes.len().max(needed_boxes)) as u32;
-        let mut asset_fields: Vec<(usize, FieldVal)> =
-            vec![(0, FieldVal::Inline(vec![0; 4]))];
+        let mut asset_fields: Vec<(usize, FieldVal)> = vec![(0, FieldVal::Inline(vec![0; 4]))];
         if total_pages > 1 {
             asset_fields.push((2, FieldVal::Inline(total_pages.to_le_bytes().to_vec())));
         }
@@ -1023,11 +1021,7 @@ fn write_create_page(
             (2, FieldVal::Inline(vec![0; 4])), // mimeType placeholder
             (3, FieldVal::Inline(bg_info.size.to_le_bytes().to_vec())),
         ]);
-        let file_name: String = bg_info
-            .hash
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let file_name: String = bg_info.hash.iter().map(|b| format!("{b:02x}")).collect();
         let file_name = format!("{file_name}.{}", bg_info.ext);
         let name_pos = fb.write_fb_string(file_name.as_bytes());
         let mime_pos = fb.write_fb_string(bg_info.mime.as_bytes());
@@ -1221,9 +1215,7 @@ fn serialize_op(spec: &OpSpec, ts_us: u64) -> (usize, Vec<u8>) {
             *y,
             *w,
             *h,
-            image
-                .as_ref()
-                .map(|i| (&i.hash, i.file_name.as_str(), i.mime, i.dims, i.size)),
+            image.as_ref(),
         ),
         OpSpec::InsertText {
             entity,
@@ -1238,7 +1230,9 @@ fn serialize_op(spec: &OpSpec, ts_us: u64) -> (usize, Vec<u8>) {
             size,
             rgba,
             font,
-        } => write_modify_style(&mut fb, *entity, ts_us, *start, *end, *bold, *size, rgba, font),
+        } => write_modify_style(
+            &mut fb, *entity, ts_us, *start, *end, *bold, *size, rgba, font,
+        ),
         OpSpec::Shape {
             entity,
             page,
@@ -1267,7 +1261,11 @@ struct Xf {
 }
 
 impl Xf {
-    const IDENTITY: Xf = Xf { s: 1.0, ox: 0.0, oy: 0.0 };
+    const IDENTITY: Xf = Xf {
+        s: 1.0,
+        ox: 0.0,
+        oy: 0.0,
+    };
 
     fn is_identity(&self) -> bool {
         self.s == 1.0 && self.ox == 0.0 && self.oy == 0.0
@@ -1327,13 +1325,9 @@ fn build_note_bundle(
             let xf: Xf = $xf;
             let pts = match $pts {
                 InkPts::Ref(r) if xf.is_identity() => InkPts::Ref(r),
-                InkPts::Ref(r) => {
-                    InkPts::Owned(r.iter().map(|&p| xf.apply(p)).collect())
-                }
+                InkPts::Ref(r) => InkPts::Owned(r.iter().map(|&p| xf.apply(p)).collect()),
                 InkPts::Owned(v) if xf.is_identity() => InkPts::Owned(v),
-                InkPts::Owned(v) => {
-                    InkPts::Owned(v.iter().map(|&p| xf.apply(p)).collect())
-                }
+                InkPts::Owned(v) => InkPts::Owned(v.iter().map(|&p| xf.apply(p)).collect()),
             };
             specs.push(OpSpec::Ink {
                 entity: ids.next(),
@@ -1394,9 +1388,7 @@ fn build_note_bundle(
                 .or_insert_with(|| sniff_asset(bytes));
             bg_boxes
                 .entry(cfg.attachment.clone())
-                .or_insert_with(|| {
-                    doc.pdf_page_boxes(&cfg.attachment).unwrap_or_default()
-                });
+                .or_insert_with(|| doc.pdf_page_boxes(&cfg.attachment).unwrap_or_default());
         }
     }
 
@@ -1419,14 +1411,13 @@ fn build_note_bundle(
 
             // Extend the run only while pages share a PDF binding.
             let mut count = 1usize;
-            if att.is_some() {
+            if let Some(att) = att {
                 while i + count < pages.len() {
                     let c2 = cfg_of(&pages[i + count]);
                     let same = match c2.map(|c| c.attachment.as_str()) {
-                        Some(b) if b == att.unwrap() => {
+                        Some(b) if b == att => {
                             let expect = first_pdf + count as u32;
-                            c2.and_then(|c| c.pdf_page).unwrap_or(0) as u32
-                                == expect
+                            c2.and_then(|c| c.pdf_page).unwrap_or(0) as u32 == expect
                         }
                         _ => false,
                     };
@@ -1514,7 +1505,15 @@ fn build_note_bundle(
                         // encodes them as alpha 0.5; native highlighters
                         // round-trip here at 0x6B/255 ≈ 0.42).
                         let marker = s.rgba[3].is_finite() && s.rgba[3] < 0.99;
-                        ink!(page_id, InkPts::Ref(&s.points), s.width, s.rgba, xf, true, marker);
+                        ink!(
+                            page_id,
+                            InkPts::Ref(&s.points),
+                            s.width,
+                            s.rgba,
+                            xf,
+                            true,
+                            marker
+                        );
                     }
                 }
                 Item::Shape(sh) => {
@@ -1575,16 +1574,22 @@ fn build_note_bundle(
                 }
                 Item::Path(p) => {
                     if p.points.len() >= 2 {
-                        ink!(page_id, InkPts::Ref(&p.points), p.width, p.rgba, xf, true, false);
+                        ink!(
+                            page_id,
+                            InkPts::Ref(&p.points),
+                            p.width,
+                            p.rgba,
+                            xf,
+                            true,
+                            false
+                        );
                     }
                     if let Some(head) = p.head {
                         // Arrowhead triangle → small filled polygon.
                         specs.push(OpSpec::Shape {
                             entity: ids.next(),
                             page: page_id,
-                            geom: ShapeGeom::Polygon(
-                                head.iter().map(|&pt| xf.apply(pt)).collect(),
-                            ),
+                            geom: ShapeGeom::Polygon(head.iter().map(|&pt| xf.apply(pt)).collect()),
                             rotation: 0.0,
                             color: p.rgba,
                             fill: Some(p.rgba),
@@ -1616,10 +1621,9 @@ fn build_note_bundle(
                 Item::Connector(c) => {
                     ink!(
                         page_id,
-                        InkPts::Owned(vec![
-                            [c.anchor[0], c.anchor[1]],
-                            [c.anchor[0], c.anchor[1]],
-                        ]),
+                        InkPts::Owned(
+                            vec![[c.anchor[0], c.anchor[1]], [c.anchor[0], c.anchor[1]],]
+                        ),
                         c.width,
                         c.rgba,
                         xf,
@@ -1752,8 +1756,8 @@ fn build_note_bundle(
             )
         };
         let mut pad_content = String::with_capacity(pad + indent);
-        pad_content.extend(std::iter::repeat('\n').take(pad));
-        pad_content.extend(std::iter::repeat(' ').take(indent));
+        pad_content.extend(std::iter::repeat_n('\n', pad));
+        pad_content.extend(std::iter::repeat_n(' ', indent));
         if !same_line {
             cur_y += pad as f32 * PAD_PITCH;
             cur_end_x = TEXT_LEFT;
@@ -1791,18 +1795,10 @@ fn build_note_bundle(
             rgba,
             font: "Inter".to_string(),
         });
-        prev_insert = Some((
-            text_entity.0,
-            text_entity.1,
-            text_chars.saturating_sub(1),
-        ));
+        prev_insert = Some((text_entity.0, text_entity.1, text_chars.saturating_sub(1)));
         cur_end_x += indent as f32 * TEXT_SPACE_W;
         let n_lines = text.lines().count().max(1) as f32;
-        let last_len = text
-            .lines()
-            .last()
-            .map(|l| l.chars().count())
-            .unwrap_or(0) as f32;
+        let last_len = text.lines().last().map(|l| l.chars().count()).unwrap_or(0) as f32;
         let this_h = line_h(size);
         if n_lines > 1.0 {
             cur_end_x = TEXT_LEFT + last_len * size * 0.55;
@@ -2074,12 +2070,7 @@ pub fn write_ntb(pages: &[Page], doc: &Document, title: &str, mut w: impl Write)
     .collect();
     let hashes: HashMap<String, [u8; 64]> = atts
         .iter()
-        .map(|(key, bytes)| {
-            (
-                key.clone(),
-                ptr_hash[&(Arc::as_ptr(bytes) as usize)],
-            )
-        })
+        .map(|(key, bytes)| (key.clone(), ptr_hash[&(Arc::as_ptr(bytes) as usize)]))
         .collect();
 
     let (bundle, title, _note_guid, _ts_ms, subject_id) =
@@ -2165,7 +2156,11 @@ fn crc32(data: &[u8]) -> u32 {
     for (i, e) in table.iter_mut().enumerate() {
         let mut c = i as u32;
         for _ in 0..8 {
-            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
         }
         *e = c;
     }
@@ -2358,14 +2353,24 @@ mod tests {
         let mut z = zip::ZipArchive::new(std::io::Cursor::new(&out)).unwrap();
         assert_eq!(z.by_name("version").unwrap().size(), 1);
         let mut version = Vec::new();
-        z.by_name("version").unwrap().read_to_end(&mut version).unwrap();
+        z.by_name("version")
+            .unwrap()
+            .read_to_end(&mut version)
+            .unwrap();
         assert_eq!(version, b"1");
         assert!(z.by_name("noteBundle").is_ok());
         let names: Vec<String> = (0..z.len())
             .filter_map(|i| z.by_index(i).ok().map(|e| e.name().to_string()))
             .collect();
-        assert_eq!(names.len(), names.iter().collect::<std::collections::HashSet<_>>().len());
-        assert!(names.iter().all(|n| z.by_name(n).unwrap().size() as u64 <= MOBILE_MAX_ENTRY));
+        assert_eq!(
+            names.len(),
+            names.iter().collect::<std::collections::HashSet<_>>().len()
+        );
+        assert!(
+            names
+                .iter()
+                .all(|n| z.by_name(n).unwrap().size() <= MOBILE_MAX_ENTRY)
+        );
         assert!(out.len() as u64 <= MOBILE_MAX_ARCHIVE);
     }
 
@@ -2507,14 +2512,19 @@ mod tests {
             .unwrap()
             .read_to_end(&mut bundle)
             .unwrap();
-        let (_m, _s, _p, _t, _sh, blocks, note_text) =
-            ntb::parse_bundle_public(&bundle).unwrap();
+        let (_m, _s, _p, _t, _sh, blocks, note_text) = ntb::parse_bundle_public(&bundle).unwrap();
         let img = blocks.iter().find(|b| b.kind == 1).expect("image block");
         assert_eq!(img.page, Some((0, 1, 0)));
-        assert_eq!(img.asset_hash.map(|h| h.to_vec()), Some(compute_hash(&png_bytes).to_vec()));
+        assert_eq!(
+            img.asset_hash.map(|h| h.to_vec()),
+            Some(compute_hash(&png_bytes).to_vec())
+        );
         assert!((img.x - 50.0).abs() < 0.1 && (img.w - 100.0).abs() < 0.1);
         assert!(blocks.iter().all(|b| b.kind != 0));
-        assert!(note_text.contains("Hello blocks"), "stream text: {note_text:?}");
+        assert!(
+            note_text.contains("Hello blocks"),
+            "stream text: {note_text:?}"
+        );
     }
 
     #[test]
@@ -2532,7 +2542,10 @@ mod tests {
         let out = write_ntb_to_vec(&pages, &doc, "Test").unwrap();
         let mut z = zip::ZipArchive::new(std::io::Cursor::new(out)).unwrap();
         let mut b = Vec::new();
-        z.by_name("noteBundle").unwrap().read_to_end(&mut b).unwrap();
+        z.by_name("noteBundle")
+            .unwrap()
+            .read_to_end(&mut b)
+            .unwrap();
 
         let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;
         let i32_at = |o: usize| i32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as isize;
@@ -2585,7 +2598,11 @@ mod tests {
         assert!(xf.ox.abs() < 1e-3 && xf.oy.abs() < 1e-3);
         let mid = xf.apply([gn_page.width * 0.5, 34.2]);
         assert!((mid[0] - NOTE_W * 0.5).abs() < 0.05);
-        assert!(mid[1] > 20.0, "top-of-page ink must stay positive, got {}", mid[1]);
+        assert!(
+            mid[1] > 20.0,
+            "top-of-page ink must stay positive, got {}",
+            mid[1]
+        );
 
         let ntb_page = Page {
             uuid: "ntb-p0000#abc:1".into(),
@@ -2605,7 +2622,11 @@ mod tests {
             3 0 obj\n<< /Type /Page /Parent 1 0 R /MediaBox [0 0 0 0] >>\nendobj\n\
             trailer\n<< /Root 1 0 R >>\n%%EOF\n";
         let fixed = repair_pdf_boxes(pdf).expect("degenerate box must be repaired");
-        assert_eq!(fixed.len(), pdf.len(), "in-place rename must preserve length");
+        assert_eq!(
+            fixed.len(),
+            pdf.len(),
+            "in-place rename must preserve length"
+        );
         let s = String::from_utf8_lossy(&fixed);
         assert!(s.contains("/OblyxMBx [0 0 0 0]"));
         assert!(!s.contains("/MediaBox [0 0 0 0]"));

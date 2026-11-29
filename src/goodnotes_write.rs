@@ -572,7 +572,11 @@ pub fn write_goodnotes(pages: &[Page], doc: &Document, mut w: impl Write) -> Res
     let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     for (key, att_uuid) in &att_file_map {
         if let Some(bytes) = doc.attachments.get(key) {
-            let o = if bytes.len() >= 64 * 1024 { stored } else { opts };
+            let o = if bytes.len() >= 64 * 1024 {
+                stored
+            } else {
+                opts
+            };
             zip.start_file(format!("attachments/{att_uuid}"), o)?;
             zip.write_all(bytes)?;
         }

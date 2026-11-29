@@ -58,8 +58,8 @@ pub fn zip_members(data: &[u8], names: &[&str]) -> anyhow::Result<Vec<Option<Vec
     names
         .par_iter()
         .map(|name| {
-            let mut z = zip::ZipArchive::new(Cursor::new(data))
-                .context("zip open for member read")?;
+            let mut z =
+                zip::ZipArchive::new(Cursor::new(data)).context("zip open for member read")?;
             let mut f = match z.by_name(name) {
                 Ok(f) => f,
                 Err(zip::result::ZipError::FileNotFound) => return Ok(None),
@@ -77,8 +77,7 @@ pub fn zip_members(data: &[u8], names: &[&str]) -> anyhow::Result<Vec<Option<Vec
 pub fn zip_members(data: &[u8], names: &[&str]) -> anyhow::Result<Vec<Option<Vec<u8>>>> {
     use anyhow::Context;
     use std::io::{Cursor, Read};
-    let mut z =
-        zip::ZipArchive::new(Cursor::new(data)).context("zip open for member read")?;
+    let mut z = zip::ZipArchive::new(Cursor::new(data)).context("zip open for member read")?;
     let mut out = Vec::with_capacity(names.len());
     for name in names {
         let mut f = match z.by_name(name) {

@@ -5,9 +5,12 @@ against sample files*. Unverified guesses are marked as hypotheses and must not
 be relied on.
 
 Samples used for verification were personal notebooks; they are **not** part of
-this repository and no content derived from them is committed here. The probe
-tooling (`cargo run --example ntb_probe -- <path>`) reads a path given on the
-command line.
+this repository and no content derived from them is committed here. The
+historical `ntb_probe` example used during reverse engineering is no longer in
+the repository; it was invoked as `cargo run --example ntb_probe -- <path>`.
+Current programmatic inspection uses the public `oblyx::ntb` API;
+`tests/ntb_scan.rs` also provides diagnostic scans, run with
+`NTB_DIR=<dir> cargo test --test ntb_scan -- --nocapture`.
 
 Not affiliated with or endorsed by Notability or Notefile.
 
@@ -274,7 +277,9 @@ heuristics ("non-standard trailers", shifted-header fallbacks) are gone.
 
 #### Decoded totals (current reader, all 9 samples)
 
-`cargo run --example ntb_probe -- <path>`. Counts are the **live**
+The counts below were originally produced by the historical probe example; they
+can now be derived through `oblyx::ntb::open()` from `NtbDocument::strokes`,
+`NtbStroke::point_count` and `NtbDocument::shapes`. Counts are the **live**
 entities after the CRDT fold (creates patched by modifies, deletes
 removed — §7); "path elements" is the sum of `NtbStroke::point_count`,
 i.e. the `qT` elements, not the sampled polyline points:
@@ -614,8 +619,9 @@ parser. Verified against all 9 sample notebooks (Notability 16.12.5):
 | M1 | 0 | 0 | 0 |
 | P1 | 515 | 11 246 | 9 |
 
-These are the live counts after the CRDT fold (`cargo run --example
-ntb_probe -- <path>`). The pre-fold numbers previously listed here (B1 563
+These are the live counts after the CRDT fold, as exposed by the current
+`oblyx::ntb` API (`NtbDocument::strokes`, `NtbStroke::point_count` and
+`NtbDocument::shapes`). The pre-fold numbers previously listed here (B1 563
 strokes / 16 800 records) counted entities the fold now removes; Cambridge
 and M1 have no live ink at all, so their paired PDFs — which still carry
 rasterized handwriting — are stale exports (§4.5).

@@ -21,19 +21,21 @@ const CANDIDATES: &[&str] = &[
 fn load_font() -> Option<Font> {
     for path in CANDIDATES {
         if let Ok(bytes) = std::fs::read(path)
-            && let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
-                return Some(font);
-            }
+            && let Ok(font) = Font::from_bytes(bytes, FontSettings::default())
+        {
+            return Some(font);
+        }
     }
     if let Ok(out) = std::process::Command::new("fc-match")
         .args(["-f", "%{file}", "sans-serif"])
         .output()
         && out.status.success()
-            && let Ok(path) = String::from_utf8(out.stdout)
-                && let Ok(bytes) = std::fs::read(path.trim())
-                    && let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
-                        return Some(font);
-                    }
+        && let Ok(path) = String::from_utf8(out.stdout)
+        && let Ok(bytes) = std::fs::read(path.trim())
+        && let Ok(font) = Font::from_bytes(bytes, FontSettings::default())
+    {
+        return Some(font);
+    }
     None
 }
 
@@ -54,19 +56,21 @@ const BOLD_CANDIDATES: &[&str] = &[
 fn load_bold_font() -> Option<Font> {
     for path in BOLD_CANDIDATES {
         if let Ok(bytes) = std::fs::read(path)
-            && let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
-                return Some(font);
-            }
+            && let Ok(font) = Font::from_bytes(bytes, FontSettings::default())
+        {
+            return Some(font);
+        }
     }
     if let Ok(out) = std::process::Command::new("fc-match")
         .args(["-f", "%{file}", "sans-serif:bold"])
         .output()
         && out.status.success()
-            && let Ok(path) = String::from_utf8(out.stdout)
-                && let Ok(bytes) = std::fs::read(path.trim())
-                    && let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
-                        return Some(font);
-                    }
+        && let Ok(path) = String::from_utf8(out.stdout)
+        && let Ok(bytes) = std::fs::read(path.trim())
+        && let Ok(font) = Font::from_bytes(bytes, FontSettings::default())
+    {
+        return Some(font);
+    }
     None
 }
 
