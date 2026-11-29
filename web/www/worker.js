@@ -21,6 +21,21 @@ function outText() {
   return dec.decode(outBytes());
 }
 
+function base64Bytes(base64) {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function parseMaybeJson(text, label) {
+  try {
+    return JSON.parse(text || "{}");
+  } catch (err) {
+    throw new Error(`invalid ${label}: ${err && err.message ? err.message : String(err)}`);
+  }
+}
+
 // Input-taking exports consume the buffer (no double free).
 function withInput(bytes, fn) {
   const p = W.oblyx_alloc(bytes.length) >>> 0;
@@ -31,7 +46,7 @@ function withInput(bytes, fn) {
 async function init() {
   // Query string is the wasm hash. worker.js revalidates; the wasm file is
   // cached, so a new worker must not keep calling exports the cached module lacks.
-  const resp = await fetch("oblyx_web.wasm?v=f59d4615513d");
+  const resp = await fetch("oblyx_web.wasm?v=bd668666885f");
   if (!resp.ok) throw new Error(`wasm download failed: HTTP ${resp.status}`);
   const imports = {
     oblyx: {
@@ -126,6 +141,57 @@ self.onmessage = (e) => {
         if (rc !== 0) throw new Error(outText());
         const bytes = outBytes();
         postMessage({ type: "page_image", index: msg.index, buffer: bytes.buffer }, [bytes.buffer]);
+        break;
+      }
+      case "hw_template": {
+        // The wasm ABI has one output buffer. oblyx_hw_template therefore returns
+        // {"spec": <object>, "pdf_base64": <bytes>}; decode the PDF here so the
+        // UI receives the same binary buffer it would have had with a two-value ABI.
+        const rc = W.oblyx_hw_template();
+        if (rc !== 0) throw new Error(outText());
+        const envelope = JSON.parse(outText());
+        const pdf = base64Bytes(envelope.pdf_base64 || "");
+        const specJson = typeof envelope.spec === "string" ? envelope.spec : JSON.stringify(envelope.spec);
+        postMessage({ type: "hw_template_ready", pdfBuffer: pdf.buffer, specJson }, [pdf.buffer]);
+        break;
+      }
+      case "hw_extract": {
+        const rc = withInput(enc.encode(msg.specJson || ""), (p, n) => W.oblyx_hw_extract(p, n));
+        if (rc !== 0) throw new Error(outText());
+        postMessage({ type: "hw_extracted", resultJson: outText() });
+        break;
+      }
+      case "hw_compile": {
+        const rc = withInput(enc.encode(msg.adjustedJson || ""), (p, n) => W.oblyx_hw_compile(p, n));
+        if (rc !== 0) throw new Error(outText());
+        const bytes = outBytes();
+        postMessage({ type: "hw_compiled", profileBuffer: bytes.buffer }, [bytes.buffer]);
+        break;
+      }
+      case "hw_preview": {
+        const params = typeof msg.paramsJson === "string"
+          ? parseMaybeJson(msg.paramsJson, "preview params")
+          : (msg.paramsJson ?? {});
+        const request = enc.encode(JSON.stringify({ text: String(msg.text ?? ""), params }));
+        const rc = withInput(request, (p, n) => W.oblyx_hw_preview(p, n));
+        if (rc !== 0) throw new Error(outText());
+        const preview = JSON.parse(outText());
+        postMessage({ type: "hw_previewed", svg: preview.svg, missing: preview.missing || [] });
+        break;
+      }
+      case "hw_export": {
+        const params = typeof msg.paramsJson === "string"
+          ? parseMaybeJson(msg.paramsJson, "export params")
+          : (msg.paramsJson ?? {});
+        const request = enc.encode(JSON.stringify({
+          text: String(msg.text ?? ""),
+          params,
+          format: String(msg.format ?? "pdf"),
+        }));
+        const rc = withInput(request, (p, n) => W.oblyx_hw_export(p, n));
+        if (rc !== 0) throw new Error(outText());
+        const bytes = outBytes();
+        postMessage({ type: "done", buffer: bytes.buffer }, [bytes.buffer]);
         break;
       }
       case "convert": {

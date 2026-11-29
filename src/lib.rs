@@ -5,11 +5,12 @@ pub mod geom;
 pub mod goodnotes_write;
 #[cfg(feature = "gui")]
 pub mod gui;
+pub mod handwrite;
 pub mod mem;
 pub mod ntb;
 pub mod ntb_write;
-pub(crate) mod par;
 pub mod paper;
+pub(crate) mod par;
 pub mod pb;
 pub mod pbw;
 mod pdfinput;

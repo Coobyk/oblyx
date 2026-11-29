@@ -1,4 +1,5 @@
 import { convertFile, formatSize, prewarm, loadThumbnails } from "./engine.js"
+import { initHandwriting } from "./handwriting.js"
 
 const input = document.querySelector("#notebook-file")
 const dropzone = document.querySelector("#dropzone")
@@ -34,6 +35,27 @@ let outputFormat = "pdf"
 let outputPackaging = "zip"
 let savedMeta = null
 let previewLoaded = false
+
+const page = document.querySelector(".page")
+const converterView = document.querySelector("#converter-view")
+const handwritingView = document.querySelector("#handwriting-view")
+const viewButtons = document.querySelectorAll(".view-button")
+
+function setView(view) {
+  const handwriting = view === "handwriting"
+  converterView.hidden = handwriting
+  handwritingView.hidden = !handwriting
+  page.classList.toggle("page-wide", handwriting)
+  for (const button of viewButtons) {
+    const selected = button.dataset.view === view
+    button.classList.toggle("is-active", selected)
+    button.setAttribute("aria-pressed", String(selected))
+  }
+}
+
+for (const button of viewButtons) {
+  button.addEventListener("click", () => setView(button.dataset.view))
+}
 
 function selectOption(group, value) {
   for (const button of group.querySelectorAll(".segment")) {
@@ -314,3 +336,5 @@ if ("requestIdleCallback" in window) {
 } else {
   setTimeout(() => prewarm(), 300)
 }
+
+initHandwriting()

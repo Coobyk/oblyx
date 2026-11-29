@@ -14,7 +14,12 @@
     <main class="page">
       <h1 class="wordmark">oblyx</h1>
 
-      <section class="converter" aria-label="Goodnotes converter">
+      <nav class="view-switch" aria-label="App views">
+        <button class="view-button is-active" type="button" data-view="convert" aria-pressed="true">Convert</button>
+        <button class="view-button" type="button" data-view="handwriting" aria-pressed="false">Handwriting</button>
+      </nav>
+
+      <section class="converter" id="converter-view" aria-label="Goodnotes converter">
         <label class="dropzone" id="dropzone" for="notebook-file" tabindex="0">
           <input id="notebook-file" type="file" accept=".goodnotes,.ntb,.zip,application/zip,application/octet-stream" />
           <span class="upload-icon" aria-hidden="true">↑</span>
@@ -72,6 +77,143 @@
         <div class="results" id="results" hidden></div>
         <p class="privacy">Files stay on your device.</p>
         <a class="repository-link" href="https://github.com/Coobyk/oblyx" target="_blank" rel="noreferrer">GitHub repository <span aria-hidden="true">↗</span></a>
+      </section>
+
+      <section class="handwriting" id="handwriting-view" aria-label="Handwriting profile builder" hidden>
+        <div class="hw-topline">
+          <div>
+            <h2>Handwriting profile</h2>
+            <p>Capture your cursive writing once, correct the letter splits, then type with your own ink.</p>
+          </div>
+          <span class="hw-engine" id="hw-engine-label">mock engine</span>
+        </div>
+
+        <div class="hw-steps" id="hw-steps" aria-label="Handwriting steps">
+          <button class="hw-step is-active" type="button" data-step="template"><span>1</span>Template</button>
+          <button class="hw-step" type="button" data-step="upload"><span>2</span>Upload</button>
+          <button class="hw-step" type="button" data-step="editor" disabled><span>3</span>Adjust</button>
+          <button class="hw-step" type="button" data-step="preview" disabled><span>4</span>Preview</button>
+        </div>
+
+        <p class="error" id="hw-error" role="alert" hidden></p>
+
+        <section class="hw-panel" id="hw-panel-template" data-panel="template">
+          <h3>Write the calibration template</h3>
+          <p class="hw-copy">Download the template, import it into Notability or GoodNotes, write each prompt in cursive on the guide lines, then export the notebook.</p>
+          <div class="hw-actions">
+            <button class="button button-primary hw-primary" id="hw-download-template" type="button">Download template PDF</button>
+            <button class="button button-ghost" id="hw-download-spec" type="button">Download spec JSON</button>
+            <label class="button button-ghost hw-file-button" for="hw-spec-file">
+              Upload spec JSON
+              <input id="hw-spec-file" type="file" accept=".json,application/json" />
+            </label>
+          </div>
+          <p class="hw-note" id="hw-template-status">Loading template…</p>
+          <div class="hw-step-actions">
+            <span></span>
+            <button class="button button-primary hw-primary" id="hw-to-upload" type="button">Continue</button>
+          </div>
+        </section>
+
+        <section class="hw-panel" id="hw-panel-upload" data-panel="upload" hidden>
+          <h3>Upload the filled notebook</h3>
+          <p class="hw-copy">Export the written template as a <code>.ntb</code> or <code>.goodnotes</code> file and choose it here. The notebook never leaves your device.</p>
+          <label class="dropzone hw-dropzone" id="hw-notebook-dropzone" for="hw-notebook-file" tabindex="0">
+            <input id="hw-notebook-file" type="file" accept=".goodnotes,.ntb,application/octet-stream" />
+            <span class="upload-icon" aria-hidden="true">↑</span>
+            <span class="drop-title">Choose the filled notebook</span>
+            <span class="drop-hint">.goodnotes or .ntb</span>
+          </label>
+          <div class="file-row" id="hw-notebook-row" hidden>
+            <span class="file-symbol" aria-hidden="true">▤</span>
+            <span class="file-details">
+              <span class="file-name" id="hw-notebook-name"></span>
+              <span class="file-size" id="hw-notebook-size"></span>
+            </span>
+            <button class="button button-ghost button-small" id="hw-clear-notebook" type="button">Clear</button>
+          </div>
+          <div class="hw-actions">
+            <button class="button button-primary hw-primary" id="hw-extract" type="button">Extract ink</button>
+            <button class="button button-ghost" id="hw-sample" type="button">Use sample ink</button>
+          </div>
+          <p class="hw-note" id="hw-upload-status"></p>
+          <div class="hw-step-actions">
+            <button class="button button-ghost" type="button" data-goto="template">Back</button>
+            <span></span>
+          </div>
+        </section>
+
+        <section class="hw-panel hw-panel-editor" id="hw-panel-editor" data-panel="editor" hidden>
+          <div class="hw-editor-head">
+            <div>
+              <h3>Adjust the letter splits</h3>
+              <p class="hw-copy">Drag the dashed boundaries, click damaged letters to exclude them, then approve each line.</p>
+            </div>
+            <div class="hw-progress" id="hw-progress">0/0 approved</div>
+          </div>
+          <div class="hw-editor-layout">
+            <aside class="hw-lines" aria-label="Template lines">
+              <div class="hw-lines-title">Lines</div>
+              <div class="hw-line-list" id="hw-line-list" role="listbox" aria-label="Template lines" tabindex="0"></div>
+            </aside>
+            <div class="hw-editor-main">
+              <div class="hw-toolbar">
+                <div class="hw-tool-group" aria-label="Zoom controls">
+                  <button class="button button-ghost button-small" id="hw-zoom-out" type="button" aria-label="Zoom out">−</button>
+                  <button class="button button-ghost button-small" id="hw-zoom-fit" type="button">Fit</button>
+                  <button class="button button-ghost button-small" id="hw-zoom-in" type="button" aria-label="Zoom in">+</button>
+                </div>
+                <div class="hw-tool-group" aria-label="Ink nudge controls">
+                  <span class="hw-tool-label">Ink</span>
+                  <button class="button button-ghost button-small" type="button" data-nudge-x="-0.5" aria-label="Nudge ink left">←</button>
+                  <button class="button button-ghost button-small" type="button" data-nudge-x="0.5" aria-label="Nudge ink right">→</button>
+                  <button class="button button-ghost button-small" type="button" data-nudge-y="0.5" aria-label="Nudge ink up">↑</button>
+                  <button class="button button-ghost button-small" type="button" data-nudge-y="-0.5" aria-label="Nudge ink down">↓</button>
+                  <button class="button button-ghost button-small" id="hw-nudge-reset" type="button">Reset</button>
+                  <span class="hw-nudge-value" id="hw-nudge-value">dx 0 · dy 0</span>
+                </div>
+                <button class="button button-primary hw-primary hw-approve" id="hw-approve" type="button">Approve line</button>
+              </div>
+              <p class="hw-line-prompt" id="hw-line-prompt"></p>
+              <p class="hw-warning" id="hw-line-warning" hidden></p>
+              <div class="hw-canvas-wrap" id="hw-canvas-wrap">
+                <svg class="hw-canvas" id="hw-canvas" role="application" aria-label="Ink segmentation editor"></svg>
+              </div>
+              <div class="hw-editor-footer">
+                <p class="hw-note">Click a letter to exclude or restore it. Arrow keys move between lines; Enter approves.</p>
+                <div class="hw-inline-actions">
+                  <button class="button button-ghost" type="button" data-goto="upload">Back</button>
+                  <button class="button button-primary hw-primary" type="button" data-goto="preview">Preview profile</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="hw-panel" id="hw-panel-preview" data-panel="preview" hidden>
+          <h3>Preview and export</h3>
+          <p class="hw-copy">Type any text to test the compiled profile. Missing characters are letters that were excluded or absent from the template.</p>
+          <label class="hw-field">
+            <span>Preview text</span>
+            <textarea id="hw-preview-text" rows="5">the quick brown fox jumps over the lazy dog</textarea>
+          </label>
+          <div class="hw-preview-controls">
+            <label class="hw-control"><span>Size</span><input id="hw-font-size" type="number" min="8" max="96" step="1" value="30" /></label>
+            <label class="hw-control"><span>Ink</span><input id="hw-ink-color" type="color" value="#20242c" /></label>
+            <label class="hw-control"><span>Width</span><input id="hw-ink-width" type="range" min="0.4" max="2.5" step="0.1" value="1" /></label>
+          </div>
+          <div class="hw-preview-output" id="hw-preview-output" aria-live="polite"></div>
+          <p class="hw-warning" id="hw-missing" hidden></p>
+          <div class="hw-actions">
+            <button class="button button-primary hw-primary" id="hw-download-profile" type="button">Download .oblyxfont</button>
+            <button class="button button-ghost" id="hw-export-test" type="button">Export test PDF</button>
+          </div>
+          <p class="hw-note" id="hw-preview-status"></p>
+          <div class="hw-step-actions">
+            <button class="button button-ghost" type="button" data-goto="editor">Back</button>
+            <span></span>
+          </div>
+        </section>
       </section>
     </main>
     <script type="module" src="/app.js"></script>

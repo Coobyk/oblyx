@@ -12,5 +12,7 @@ crate-type = ["cdylib"]
 [dependencies]
 oblyx = { path = ".." }
 zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
+base64 = "0.23.1"
+serde_json = "1.0.151"
 # Matches the wasm getrandom backend configured in ../.cargo/config.toml.
 getrandom = { version = "0.4", default-features = false }

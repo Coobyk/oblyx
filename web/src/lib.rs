@@ -30,9 +30,13 @@ use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use base64::Engine as _;
 use oblyx::convert::{Sink, ZipSink, zip_member_layout};
 use oblyx::doc::{Document, Page};
 use oblyx::goodnotes_write::write_goodnotes_to_vec;
+use oblyx::handwrite::{
+    Profile, SynthParams, compile_profile, extract_json, preview_svg, synthesize, template_pdf,
+};
 use oblyx::ntb_write::write_ntb_to_vec;
 use oblyx::render::pdf::document_to_pdf_with;
 use oblyx::render::png::page_to_jpeg;
@@ -80,6 +84,8 @@ thread_local! {
     /// `Rc` keeps cache hits cheap: cloning hundreds of pages of strokes on
     /// every thumbnail/convert call spikes wasm memory on large notebooks.
     static DECODED_PAGES: RefCell<Option<Rc<Vec<Page>>>> = const { RefCell::new(None) };
+    /// Latest compiled handwriting profile JSON, retained for preview/export.
+    static HW_PROFILE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 fn set_out(bytes: Vec<u8>) -> i32 {
@@ -482,6 +488,188 @@ pub extern "C" fn oblyx_render_page(index: u32) -> i32 {
     })
 }
 
+/// UTF-8 input helper for the JSON-based handwriting exports. Input buffers
+/// are consumed exactly once, matching the rest of the ABI.
+fn input_text(ptr: *mut u8, len: usize, label: &str) -> Result<String, String> {
+    String::from_utf8(take_input(ptr, len)).map_err(|e| format!("{label} is not UTF-8: {e}"))
+}
+
+/// Generate the fixed handwriting calibration template. OUT is one JSON
+/// envelope whose `spec` member is the spec object itself and whose
+/// `pdf_base64` member carries the PDF bytes. The single-buffer ABI cannot
+/// return two unrelated byte strings, so base64 is the least surprising
+/// envelope; worker.js decodes it before transferring the PDF to the UI.
+#[unsafe(no_mangle)]
+pub extern "C" fn oblyx_hw_template() -> i32 {
+    match template_pdf() {
+        Ok((pdf, spec)) => {
+            let pdf64 = base64::engine::general_purpose::STANDARD.encode(pdf);
+            set_out(format!("{{\"spec\":{spec},\"pdf_base64\":\"{pdf64}\"}}").into_bytes())
+        }
+        Err(e) => fail(format!("could not create handwriting template: {e:#}")),
+    }
+}
+
+/// Extract calibration ink from the currently open notebook. Input is the
+/// template spec JSON string; OUT is the extraction result JSON.
+#[unsafe(no_mangle)]
+pub extern "C" fn oblyx_hw_extract(ptr: *mut u8, len: usize) -> i32 {
+    let spec_json = match input_text(ptr, len, "template spec") {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    DOC.with(|d| {
+        let doc_ref = d.borrow();
+        let Some(doc) = doc_ref.as_ref() else {
+            return fail("no document".into());
+        };
+        let pages = match ensure_pages(doc) {
+            Ok(p) => p,
+            Err(e) => return fail(e),
+        };
+        match extract_json(&spec_json, doc, &pages) {
+            Ok(json) => set_out(json.into_bytes()),
+            Err(e) => fail(format!("handwriting extraction failed: {e:#}")),
+        }
+    })
+}
+
+/// Compile adjusted extraction JSON into a handwriting profile. OUT is the
+/// profile JSON; the same JSON is retained in session state for preview/export.
+#[unsafe(no_mangle)]
+pub extern "C" fn oblyx_hw_compile(ptr: *mut u8, len: usize) -> i32 {
+    let adjusted_json = match input_text(ptr, len, "adjusted extraction") {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    match compile_profile(&adjusted_json) {
+        Ok(profile) => {
+            HW_PROFILE.with(|p| *p.borrow_mut() = Some(profile.clone()));
+            set_out(profile.into_bytes())
+        }
+        Err(e) => fail(format!("handwriting profile compilation failed: {e:#}")),
+    }
+}
+
+fn hw_profile() -> Result<String, String> {
+    HW_PROFILE
+        .with(|p| p.borrow().clone())
+        .ok_or_else(|| "no compiled handwriting profile".into())
+}
+
+fn hw_params_json(value: Option<&serde_json::Value>) -> Result<String, String> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok("{}".into()),
+        Some(serde_json::Value::String(s)) => {
+            if s.trim().is_empty() {
+                Ok("{}".into())
+            } else {
+                Ok(s.clone())
+            }
+        }
+        Some(v) => serde_json::to_string(v).map_err(|e| format!("serialize synthesis params: {e}")),
+    }
+}
+
+fn parse_hw_text_request(input: &str) -> Result<(String, String), String> {
+    let value: serde_json::Value =
+        serde_json::from_str(input).map_err(|e| format!("parse handwriting request JSON: {e}"))?;
+    let text = value
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "handwriting request needs a string \"text\" member".to_string())?
+        .to_string();
+    let params = hw_params_json(value.get("params"))?;
+    Ok((text, params))
+}
+
+/// Render a one-page SVG preview using the retained handwriting profile.
+/// Input is JSON `{"text":…,"params":…}`; OUT is `{"svg":…,"missing":[…]}`.
+#[unsafe(no_mangle)]
+pub extern "C" fn oblyx_hw_preview(ptr: *mut u8, len: usize) -> i32 {
+    let input = match input_text(ptr, len, "preview request") {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let (text, params_json) = match parse_hw_text_request(&input) {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    let profile = match hw_profile() {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    match preview_svg(&profile, &text, &params_json) {
+        Ok(json) => set_out(json.into_bytes()),
+        Err(e) => fail(format!("handwriting preview failed: {e:#}")),
+    }
+}
+
+/// Synthesize text with the retained handwriting profile and encode it as a
+/// document. Input is JSON `{"text":…,"params":…,"format":"pdf|goodnotes|ntb|svg"}`;
+/// OUT is the resulting file (multi-page SVG output is a zip, like `oblyx_convert`).
+#[unsafe(no_mangle)]
+pub extern "C" fn oblyx_hw_export(ptr: *mut u8, len: usize) -> i32 {
+    let input = match input_text(ptr, len, "export request") {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let value: serde_json::Value = match serde_json::from_str(&input) {
+        Ok(v) => v,
+        Err(e) => return fail(format!("parse handwriting export JSON: {e}")),
+    };
+    let format = match value.get("format").and_then(serde_json::Value::as_str) {
+        Some(f) => f,
+        None => return fail("handwriting export needs a string \"format\" member".into()),
+    };
+    let (text, params_json) = match parse_hw_text_request(&input) {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    let profile_json = match hw_profile() {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    let profile: Profile = match serde_json::from_str(&profile_json) {
+        Ok(p) => p,
+        Err(e) => return fail(format!("parse retained handwriting profile: {e}")),
+    };
+    let params: SynthParams = if params_json.trim().is_empty() {
+        SynthParams::default()
+    } else {
+        match serde_json::from_str(&params_json) {
+            Ok(p) => p,
+            Err(e) => return fail(format!("parse synthesis params JSON: {e}")),
+        }
+    };
+    let output = synthesize(&text, &profile, &params);
+    let doc = Document::empty();
+    let total = output.pages.len() as u32;
+    let bytes = match format {
+        "pdf" => Ok(document_to_pdf_with(&output.pages, &doc, |done| {
+            report(PHASE_RENDER, done as u32, total);
+        })),
+        "svg" => render_svg(&output.pages, &doc, total),
+        "goodnotes" => {
+            let result = write_goodnotes_to_vec(&output.pages, &doc)
+                .map_err(|e| format!("write goodnotes: {e:#}"));
+            report(PHASE_RENDER, total, total);
+            result
+        }
+        "ntb" => {
+            let result = write_ntb_to_vec(&output.pages, &doc, "handwriting")
+                .map_err(|e| format!("write ntb: {e:#}"));
+            report(PHASE_RENDER, total, total);
+            result
+        }
+        other => Err(format!("unknown handwriting export format {other}")),
+    };
+    match bytes {
+        Ok(bytes) => set_out(bytes),
+        Err(e) => fail(format!("handwriting export failed: {e}")),
+    }
+}
+
 /// Decode every page, then render. For a single notebook OUT becomes the PDF
 /// (fmt 0) or SVG (fmt 1, zip if the notebook has more than one page). Inside
 /// an archive run the bytes are written into the pending zip instead and OUT
@@ -520,7 +708,7 @@ pub extern "C" fn oblyx_convert(fmt: u32) -> i32 {
         let archived = SINK.with(|s| s.borrow().is_some());
         match fmt {
             0 => {
-                let bytes = document_to_pdf_with(&pages, doc, |done| {
+                let bytes = document_to_pdf_with(pages, doc, |done| {
                     report(PHASE_RENDER, done as u32, total);
                 });
                 if archived {
@@ -551,7 +739,7 @@ pub extern "C" fn oblyx_convert(fmt: u32) -> i32 {
                     }
                     set_out(Vec::new())
                 } else {
-                    match render_svg(&pages, doc, total) {
+                    match render_svg(pages, doc, total) {
                         Ok(bytes) => set_out(bytes),
                         Err(e) => fail(e),
                     }
@@ -559,7 +747,7 @@ pub extern "C" fn oblyx_convert(fmt: u32) -> i32 {
             }
             2 => {
                 // GoodNotes format.
-                let bytes = match write_goodnotes_to_vec(&pages, doc) {
+                let bytes = match write_goodnotes_to_vec(pages, doc) {
                     Ok(b) => b,
                     Err(e) => return fail(format!("write goodnotes: {e:#}")),
                 };
@@ -584,7 +772,7 @@ pub extern "C" fn oblyx_convert(fmt: u32) -> i32 {
                 let title = CURRENT
                     .with(|c| c.borrow().as_ref().map(|e| e.stem.clone()))
                     .unwrap_or_default();
-                let bytes = match write_ntb_to_vec(&pages, doc, &title) {
+                let bytes = match write_ntb_to_vec(pages, doc, &title) {
                     Ok(b) => b,
                     Err(e) => return fail(format!("write ntb: {e:#}")),
                 };
