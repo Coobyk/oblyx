@@ -26,7 +26,10 @@ pub use extract::{
     ExtractedLine, ExtractionResult, InkStroke, LineBBox, Segment, WordSpan, extract_json,
     segment_line_json,
 };
-pub use profile::{AdjustedExtraction, GlyphEntry, GlyphVariant, NormalizedStroke, Profile};
+pub use profile::{
+    AdjustedExtraction, GlyphEntry, GlyphVariant, NormalizedStroke, Profile, VariantQaConfig,
+    VariantQaReport, curate_variants,
+};
 pub use synth::{SynthOutput, SynthParams, synthesize};
 pub use template::{
     HAN_FONT_NAME, LATIN_FONT_NAME, PaperSpec, PaperStyle, RulingSpacing, TemplateBlock,

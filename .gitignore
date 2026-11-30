@@ -1,3 +1,5 @@
 /target
 *.goodnotes
 .wrangler/
+handschrift-bibliothek-v7.json
+w6-reference/

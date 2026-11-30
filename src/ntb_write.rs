@@ -490,6 +490,43 @@ fn df_inline(site: u16, ts: u32, index: u32) -> Vec<u8> {
     b
 }
 
+/// Boundary type byte in the 16-byte text-range Boundary struct.
+const BOUNDARY_BEFORE: u8 = 0;
+const BOUNDARY_AFTER: u8 = 1;
+
+/// A text-range boundary: a SeqId location plus a BoundaryType byte. The
+/// writer's generated ranges always reference real characters.
+#[derive(Clone, Copy)]
+struct TextBoundary {
+    location: (u16, u32, u32),
+    ty: u8,
+}
+
+impl TextBoundary {
+    fn before(location: (u16, u32, u32)) -> Self {
+        Self {
+            location,
+            ty: BOUNDARY_BEFORE,
+        }
+    }
+
+    fn after(location: (u16, u32, u32)) -> Self {
+        Self {
+            location,
+            ty: BOUNDARY_AFTER,
+        }
+    }
+}
+
+/// Write an inline 16-byte Boundary struct `{location: SeqId, type: byte, pad 3}`.
+fn boundary_inline(boundary: TextBoundary) -> Vec<u8> {
+    let (site, ts, index) = boundary.location;
+    let mut b = df_inline(site, ts, index);
+    b.push(boundary.ty);
+    b.extend_from_slice(&[0; 3]);
+    b
+}
+
 /// Write an inline Sf struct `{x f32, y f32}`.
 fn sf_xy(x: f32, y: f32) -> Vec<u8> {
     let mut b = Vec::with_capacity(8);
@@ -529,15 +566,15 @@ impl EntityGen {
     }
 }
 
-/// Write the shared op wrapper table: entity + µs timestamps + payloadType +
+/// Write the shared op wrapper table: entity + ms timestamps + payloadType +
 /// payload uoffset placeholder. Native exports carry f1/f2 wall-clock
 /// timestamps on every op; the web-importer layout omits them but the mobile
 /// importer's verifier expects the native field set.
-fn write_op_table(fb: &mut Fb, entity: (u16, u32), ts_us: u64, pt: u8) -> usize {
+fn write_op_table(fb: &mut Fb, entity: (u16, u32), ts_ms: u64, pt: u8) -> usize {
     fb.write_table(&[
         (0, FieldVal::Inline(sf_inline(entity.0, entity.1))),
-        (1, FieldVal::Inline(ts_us.to_le_bytes().to_vec())),
-        (2, FieldVal::Inline(ts_us.to_le_bytes().to_vec())),
+        (1, FieldVal::Inline(ts_ms.to_le_bytes().to_vec())),
+        (2, FieldVal::Inline(ts_ms.to_le_bytes().to_vec())),
         (4, FieldVal::Inline(vec![pt])),
         (5, FieldVal::Inline(vec![0; 4])), // payload placeholder
     ])
@@ -548,7 +585,7 @@ fn write_op_table(fb: &mut Fb, entity: (u16, u32), ts_us: u64, pt: u8) -> usize 
 fn write_create_ink(
     fb: &mut Fb,
     entity: (u16, u32),
-    ts_us: u64,
+    ts_ms: u64,
     page: (u16, u32, u32),
     points: &[[f32; 2]],
     width: f32,
@@ -575,9 +612,9 @@ fn write_create_ink(
     // Write the op table FIRST, then the payload, then the leaf blob, so every
     // uoffset points forward (required by real FlatBuffers readers).
     // Op table (native layout): f0 = entity (sf 8B inline), f1/f2 = op
-    // created/modified timestamps (u64 µs), f4 = payloadType (u8),
+    // created/modified timestamps (u64 ms), f4 = payloadType (u8),
     // f5 = payload uoffset.
-    let op = write_op_table(fb, entity, ts_us, PT_CREATE_INK);
+    let op = write_op_table(fb, entity, ts_ms, PT_CREATE_INK);
 
     // CreateInk payload (native): f0 page (df inline), f1 origin (Sf inline),
     // f4 tool enum (2 = Highlighter; pens omit it), f5 style, f7 colour
@@ -604,8 +641,8 @@ fn write_create_ink(
 /// Write a CreateAsset op (pt=2). Native exports register every background
 /// attachment before pages reference it; the payload is just the 64-byte
 /// content hash, and the entity uses the reserved site id 0xffff.
-fn write_create_asset(fb: &mut Fb, entity: (u16, u32), ts_us: u64, hash: &[u8; 64]) -> usize {
-    let op = write_op_table(fb, entity, ts_us, PT_CREATE_ASSET);
+fn write_create_asset(fb: &mut Fb, entity: (u16, u32), ts_ms: u64, hash: &[u8; 64]) -> usize {
+    let op = write_op_table(fb, entity, ts_ms, PT_CREATE_ASSET);
     let payload = fb.write_table(&[(0, FieldVal::Inline(hash.to_vec()))]);
     fb.patch_uoffset(op, 5, payload);
     op
@@ -624,13 +661,13 @@ fn write_string(fb: &mut Fb, s: &str) -> usize {
 fn write_document_setup(
     fb: &mut Fb,
     entity: (u16, u32),
-    ts_us: u64,
+    ts_ms: u64,
     title: &str,
     locale: &str,
 ) -> usize {
     // Op → payload → sub-tables → strings, all written referrer-first so
     // their uoffsets point forward.
-    let op = write_op_table(fb, entity, ts_us, PT_DOCUMENT_SETUP);
+    let op = write_op_table(fb, entity, ts_ms, PT_DOCUMENT_SETUP);
 
     let payload = fb.write_table(&[
         (0, FieldVal::Inline(vec![0; 4])), // title placeholder
@@ -692,7 +729,7 @@ fn write_document_setup(
 fn write_create_block(
     fb: &mut Fb,
     entity: (u16, u32),
-    ts_us: u64,
+    ts_ms: u64,
     page: (u16, u32, u32),
     kind: u8,
     x: f32,
@@ -701,7 +738,7 @@ fn write_create_block(
     h: f32,
     image: Option<&BlockImage>,
 ) -> usize {
-    let op = write_op_table(fb, entity, ts_us, PT_CREATE_BLOCK);
+    let op = write_op_table(fb, entity, ts_ms, PT_CREATE_BLOCK);
     let mut fields = vec![
         (0, FieldVal::Inline(vec![kind])),
         (2, FieldVal::Inline(df_inline(page.0, page.1, page.2))),
@@ -715,11 +752,14 @@ fn write_create_block(
     if let Some(image) = image {
         // FlatBuffers uoffsets must point forward: write the ImageAsset
         // table first, then AssetMetadata after it, then patch.
-        let mut img_fields = vec![(0, FieldVal::Inline(vec![0; 4]))];
-        if let Some((iw, ih)) = image.dims {
-            img_fields.push((1, FieldVal::Inline(sf_xy(iw, ih))));
-        }
-        let img = fb.write_table(&img_fields);
+        // ImageAsset.size is required by the schema. Prefer intrinsic pixel
+        // dimensions; for formats we cannot sniff, fall back to the rendered
+        // size so the required field is still present and non-zero.
+        let (iw, ih) = image.dims.unwrap_or((w.max(1.0), h.max(1.0)));
+        let img = fb.write_table(&[
+            (0, FieldVal::Inline(vec![0; 4])),
+            (1, FieldVal::Inline(sf_xy(iw, ih))),
+        ]);
         let meta = fb.write_table(&[
             (0, FieldVal::Inline(image.hash.to_vec())),
             (1, FieldVal::Inline(vec![0; 4])),
@@ -743,11 +783,11 @@ fn write_create_block(
 fn write_insert_string(
     fb: &mut Fb,
     entity: (u16, u32),
-    ts_us: u64,
+    ts_ms: u64,
     anchor: Option<(u16, u32, u32)>,
     text: &str,
 ) -> usize {
-    let op = write_op_table(fb, entity, ts_us, PT_INSERT_STRING);
+    let op = write_op_table(fb, entity, ts_ms, PT_INSERT_STRING);
     let payload = match anchor {
         Some((s, t, i)) => fb.write_table(&[
             (0, FieldVal::Inline(df_inline(s, t, i))),
@@ -762,34 +802,29 @@ fn write_insert_string(
     op
 }
 
-/// Write a ModifyStyle op (pt=12): restyles the df range (`start`, `end`]
-/// and sets the stream's current style — later inserts inherit it.
-/// Native payload (decoded from live exports): f0/f1 = df range anchors
-/// `{site u16, pad u16, ts u32, index u32}` (index = char offset in the
-/// entity), f3 = u8 table (bold), f4/f5 = u8 tables (italic/underline),
-/// f7 = table→font name string, f8 = f32 table (point size),
-/// f9 = RGBA u32 table (text colour). Range `None` → all-zero anchor,
-/// which native uses for stream-head style ops.
+/// Write a ModifyStyle op (pt=12). The schema defines f0/f1 as inline
+/// 16-byte Boundary structs `{location: SeqId, type: BoundaryType}` — not
+/// bare 12-byte SeqIds — with `start` at f0 and `end` at f1. Ranges are
+/// ordinarily `Before(first char)` through `After(last char)`.
+/// f3 = SetBool table (bold), f4/f5 = SetBool tables (italic/underline),
+/// f7 = SetString table→font name string, f8 = SetFloat table (point size),
+/// f9 = SetColor table (text colour).
 #[allow(clippy::too_many_arguments)]
 fn write_modify_style(
     fb: &mut Fb,
     entity: (u16, u32),
-    ts_us: u64,
-    start: Option<(u16, u32, u32)>,
-    end: (u16, u32, u32),
+    ts_ms: u64,
+    start: TextBoundary,
+    end: TextBoundary,
     bold: u8,
     size: f32,
     rgba: &[f32; 4],
     font: &str,
 ) -> usize {
-    let op = write_op_table(fb, entity, ts_us, PT_MODIFY_STYLE);
-    let start_df = match start {
-        Some((s, t, i)) => df_inline(s, t, i),
-        None => vec![0; 12],
-    };
+    let op = write_op_table(fb, entity, ts_ms, PT_MODIFY_STYLE);
     let payload = fb.write_table(&[
-        (0, FieldVal::Inline(df_inline(end.0, end.1, end.2))),
-        (1, FieldVal::Inline(start_df)),
+        (0, FieldVal::Inline(boundary_inline(start))),
+        (1, FieldVal::Inline(boundary_inline(end))),
         (3, FieldVal::Inline(vec![0; 4])),
         (4, FieldVal::Inline(vec![0; 4])),
         (5, FieldVal::Inline(vec![0; 4])),
@@ -829,7 +864,7 @@ fn write_modify_style(
 fn write_create_shape(
     fb: &mut Fb,
     entity: (u16, u32),
-    ts_us: u64,
+    ts_ms: u64,
     page: (u16, u32, u32),
     geom: &ShapeGeom,
     rotation: f32,
@@ -837,7 +872,7 @@ fn write_create_shape(
     fill: Option<[f32; 4]>,
     border: f32,
 ) -> usize {
-    let op = write_op_table(fb, entity, ts_us, PT_CREATE_SHAPE);
+    let op = write_op_table(fb, entity, ts_ms, PT_CREATE_SHAPE);
 
     // Top-left origin = geometry bounding box minimum.
     let (ox, oy) = match geom {
@@ -965,14 +1000,14 @@ struct Bg<'a> {
 fn write_create_page(
     fb: &mut Fb,
     entity: (u16, u32),
-    ts_us: u64,
+    ts_ms: u64,
     prev: Option<(u16, u32, u32)>,
     width: f32,
     height: f32,
     background: Option<&Bg>,
     page_count: u32,
 ) -> usize {
-    let op = write_op_table(fb, entity, ts_us, PT_CREATE_PAGE);
+    let op = write_op_table(fb, entity, ts_ms, PT_CREATE_PAGE);
 
     let mut fields: Vec<(usize, FieldVal)> = Vec::new();
     if let Some(prev) = prev {
@@ -1113,8 +1148,8 @@ enum OpSpec<'a> {
     },
     Style {
         entity: (u16, u32),
-        start: Option<(u16, u32, u32)>,
-        end: (u16, u32, u32),
+        start: TextBoundary,
+        end: TextBoundary,
         bold: u8,
         size: f32,
         rgba: [f32; 4],
@@ -1151,15 +1186,15 @@ struct BlockImage {
 /// relative to field positions inside the buffer, so the whole buffer can be
 /// appended to the main one and its references stay valid; the ops vector
 /// just needs slot `i` patched to `base + op_table_pos`.
-fn serialize_op(spec: &OpSpec, ts_us: u64) -> (usize, Vec<u8>) {
+fn serialize_op(spec: &OpSpec, ts_ms: u64) -> (usize, Vec<u8>) {
     let mut fb = Fb::bare();
     let op = match spec {
         OpSpec::Setup {
             entity,
             title,
             locale,
-        } => write_document_setup(&mut fb, *entity, ts_us, title, locale),
-        OpSpec::Asset { entity, hash } => write_create_asset(&mut fb, *entity, ts_us, hash),
+        } => write_document_setup(&mut fb, *entity, ts_ms, title, locale),
+        OpSpec::Asset { entity, hash } => write_create_asset(&mut fb, *entity, ts_ms, hash),
         OpSpec::Page {
             entity,
             prev,
@@ -1170,7 +1205,7 @@ fn serialize_op(spec: &OpSpec, ts_us: u64) -> (usize, Vec<u8>) {
         } => write_create_page(
             &mut fb,
             *entity,
-            ts_us,
+            ts_ms,
             *prev,
             *width,
             *height,
@@ -1188,7 +1223,7 @@ fn serialize_op(spec: &OpSpec, ts_us: u64) -> (usize, Vec<u8>) {
         } => write_create_ink(
             &mut fb,
             *entity,
-            ts_us,
+            ts_ms,
             *page,
             pts.points(),
             *width,
@@ -1208,7 +1243,7 @@ fn serialize_op(spec: &OpSpec, ts_us: u64) -> (usize, Vec<u8>) {
         } => write_create_block(
             &mut fb,
             *entity,
-            ts_us,
+            ts_ms,
             *page,
             *kind,
             *x,
@@ -1221,7 +1256,7 @@ fn serialize_op(spec: &OpSpec, ts_us: u64) -> (usize, Vec<u8>) {
             entity,
             anchor,
             text,
-        } => write_insert_string(&mut fb, *entity, ts_us, *anchor, text),
+        } => write_insert_string(&mut fb, *entity, ts_ms, *anchor, text),
         OpSpec::Style {
             entity,
             start,
@@ -1231,7 +1266,7 @@ fn serialize_op(spec: &OpSpec, ts_us: u64) -> (usize, Vec<u8>) {
             rgba,
             font,
         } => write_modify_style(
-            &mut fb, *entity, ts_us, *start, *end, *bold, *size, rgba, font,
+            &mut fb, *entity, ts_ms, *start, *end, *bold, *size, rgba, font,
         ),
         OpSpec::Shape {
             entity,
@@ -1242,7 +1277,7 @@ fn serialize_op(spec: &OpSpec, ts_us: u64) -> (usize, Vec<u8>) {
             fill,
             border,
         } => write_create_shape(
-            &mut fb, *entity, ts_us, *page, geom, *rotation, color, *fill, *border,
+            &mut fb, *entity, ts_ms, *page, geom, *rotation, color, *fill, *border,
         ),
     };
     (op, fb.into_buf())
@@ -1747,11 +1782,16 @@ fn build_note_bundle(
                 ((doc_x - cur_end_x) / TEXT_SPACE_W).round().max(1.0) as usize,
             )
         } else {
-            if line_open {
+            let min_newlines = if line_open {
                 cur_y += cur_line_h;
-            }
+                // A line break is structural, not just vertical padding: the
+                // preceding line has no trailing newline unless we insert one.
+                1.0
+            } else {
+                0.0
+            };
             (
-                ((doc_y - cur_y) / PAD_PITCH).round().max(0.0) as usize,
+                ((doc_y - cur_y) / PAD_PITCH).round().max(min_newlines) as usize,
                 ((doc_x - TEXT_LEFT) / TEXT_SPACE_W).round().max(0.0) as usize,
             )
         };
@@ -1763,39 +1803,51 @@ fn build_note_bundle(
             cur_end_x = TEXT_LEFT;
         }
         let pad_chars = pad_content.chars().count() as u32;
-        let pad_entity = ids.next();
-        text_ops.push(OpSpec::InsertText {
-            entity: pad_entity,
-            anchor: prev_insert,
-            text: pad_content,
-        });
-        text_ops.push(OpSpec::Style {
-            entity: ids.next(),
-            start: prev_insert,
-            end: (pad_entity.0, pad_entity.1, 0),
-            bold: 0,
-            size: PAD_SIZE,
-            rgba: PAD_STYLE,
-            font: "Inter".to_string(),
-        });
-        let pad_anchor = (pad_entity.0, pad_entity.1, pad_chars.saturating_sub(1));
+        // Never emit an empty insert: it creates no characters, so indexing
+        // its "last" character would produce a dangling RGA anchor. When no
+        // padding is needed, anchor the text directly after the previous
+        // real inserted character (or at the stream head).
+        let text_anchor = if pad_chars > 0 {
+            let pad_entity = ids.next();
+            text_ops.push(OpSpec::InsertText {
+                entity: pad_entity,
+                anchor: prev_insert,
+                text: pad_content,
+            });
+            let first = (pad_entity.0, pad_entity.1, 0);
+            let last = (pad_entity.0, pad_entity.1, pad_chars - 1);
+            text_ops.push(OpSpec::Style {
+                entity: ids.next(),
+                start: TextBoundary::before(first),
+                end: TextBoundary::after(last),
+                bold: 0,
+                size: PAD_SIZE,
+                rgba: PAD_STYLE,
+                font: "Inter".to_string(),
+            });
+            Some(last)
+        } else {
+            prev_insert
+        };
         let text_chars = text.chars().count() as u32;
         let text_entity = ids.next();
         text_ops.push(OpSpec::InsertText {
             entity: text_entity,
-            anchor: Some(pad_anchor),
+            anchor: text_anchor,
             text: text.clone(),
         });
+        let first = (text_entity.0, text_entity.1, 0);
+        let last = (text_entity.0, text_entity.1, text_chars - 1);
         text_ops.push(OpSpec::Style {
             entity: ids.next(),
-            start: Some(pad_anchor),
-            end: (text_entity.0, text_entity.1, 0),
+            start: TextBoundary::before(first),
+            end: TextBoundary::after(last),
             bold: bold as u8,
             size,
             rgba,
             font: "Inter".to_string(),
         });
-        prev_insert = Some((text_entity.0, text_entity.1, text_chars.saturating_sub(1)));
+        prev_insert = Some(last);
         cur_end_x += indent as f32 * TEXT_SPACE_W;
         let n_lines = text.lines().count().max(1) as f32;
         let last_len = text.lines().last().map(|l| l.chars().count()).unwrap_or(0) as f32;
@@ -1824,8 +1876,8 @@ fn build_note_bundle(
     // hash: every converted note gets a unique, stable identity instead of
     // recycling the sample's GUID.
     let timestamp_ms = now_ms();
-    let ts_us = timestamp_ms * 1_000;
-    let op_bufs = crate::par::map(&specs, |s| serialize_op(s, ts_us));
+    let ts_ms = timestamp_ms;
+    let op_bufs = crate::par::map(&specs, |s| serialize_op(s, ts_ms));
 
     let mut guid_src = Vec::with_capacity(op_bufs.iter().map(|(_, b)| b.len()).sum::<usize>() + 8);
     guid_src.extend_from_slice(&timestamp_ms.to_le_bytes());
@@ -1876,7 +1928,7 @@ fn build_note_bundle(
 }
 
 /// Current wall-clock time in milliseconds. The root table stores ms while
-/// per-op timestamps use µs; on wasm we take what `js_sys::Date` gives.
+/// per-op timestamps use ms; on wasm we take what `js_sys::Date` gives.
 #[cfg(not(target_arch = "wasm32"))]
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -2280,6 +2332,70 @@ mod tests {
     use crate::doc::{Item, Page, Stroke};
     use std::io::Read as _;
 
+    fn bundle_from_archive(out: &[u8]) -> Vec<u8> {
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(out)).unwrap();
+        let mut bundle = Vec::new();
+        z.by_name("noteBundle")
+            .unwrap()
+            .read_to_end(&mut bundle)
+            .unwrap();
+        bundle
+    }
+
+    fn u16_at(b: &[u8], o: usize) -> u16 {
+        u16::from_le_bytes(b[o..o + 2].try_into().unwrap())
+    }
+
+    fn u32_at(b: &[u8], o: usize) -> u32 {
+        u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+    }
+
+    fn table_field(b: &[u8], tp: usize, fi: usize) -> Option<usize> {
+        let soff = i32::from_le_bytes(b[tp..tp + 4].try_into().unwrap()) as isize;
+        let vt = (tp as isize - soff) as usize;
+        let vsz = u16_at(b, vt) as usize;
+        let slot = 4 + fi * 2;
+        if slot + 2 > vsz {
+            return None;
+        }
+        let off = u16_at(b, vt + slot) as usize;
+        (off > 0).then_some(tp + off)
+    }
+
+    fn deref_uoffset(b: &[u8], pos: usize) -> usize {
+        pos + u32_at(b, pos) as usize
+    }
+
+    fn op_tables(b: &[u8]) -> Vec<usize> {
+        let root = u32_at(b, 0) as usize;
+        let vec = deref_uoffset(b, table_field(b, root, ROOT_F6_OPS).unwrap());
+        let n = u32_at(b, vec) as usize;
+        (0..n).map(|i| deref_uoffset(b, vec + 4 + i * 4)).collect()
+    }
+
+    fn read_fb_string(b: &[u8], pos: usize) -> String {
+        let sp = deref_uoffset(b, pos);
+        let len = u32_at(b, sp) as usize;
+        String::from_utf8(b[sp + 4..sp + 4 + len].to_vec()).unwrap()
+    }
+
+    fn text_page(text: &str, x: f32, y: f32) -> Vec<Page> {
+        vec![Page {
+            uuid: "p0".into(),
+            items: vec![Item::Text(crate::doc::TextBox {
+                x,
+                y,
+                size: 16.0,
+                text: text.into(),
+                font: None,
+                rgb: [0.0, 0.0, 0.0],
+                bold: false,
+            })],
+            width: 595.28,
+            height: 841.89,
+        }]
+    }
+
     #[test]
     fn path_stream_encodes_points() {
         // Non-smoothed polyline emits moveto + straight lines.
@@ -2674,6 +2790,165 @@ mod tests {
             let count = u16::from_le_bytes(stream[1..3].try_into().unwrap());
             assert!(count >= 2, "single point must gain a segment");
             assert_eq!(stream[3], PATH_MOVETO);
+        }
+    }
+
+    #[test]
+    fn empty_padding_is_not_emitted_as_a_dangling_insert() {
+        // x=40,y=0 needs no newline/space padding. An empty InsertString
+        // creates no RGA characters, so using it as the next anchor would
+        // leave the real text anchored to a nonexistent character.
+        let doc = Document::empty();
+        let pages = text_page("Hello", 40.0, 0.0);
+        let out = write_ntb_to_vec(&pages, &doc, "Test").unwrap();
+        let b = bundle_from_archive(&out);
+        let ops = op_tables(&b);
+        let payload_type = |op| b[table_field(&b, op, 4).unwrap()];
+        let inserts: Vec<usize> = ops
+            .iter()
+            .copied()
+            .filter(|&op| payload_type(op) == PT_INSERT_STRING)
+            .collect();
+        assert_eq!(inserts.len(), 1, "empty padding must not be inserted");
+        let payload = deref_uoffset(&b, table_field(&b, inserts[0], 5).unwrap());
+        assert_eq!(
+            read_fb_string(&b, table_field(&b, payload, 1).unwrap()),
+            "Hello"
+        );
+    }
+
+    #[test]
+    fn adjacent_lines_get_a_structural_newline() {
+        // Two 16 pt lines exactly one line-height apart need a newline even
+        // though no *additional* vertical padding is required.
+        let doc = Document::empty();
+        let mk = |text: &str, y: f32| {
+            Item::Text(crate::doc::TextBox {
+                x: 40.0,
+                y,
+                size: 16.0,
+                text: text.into(),
+                font: None,
+                rgb: [0.0, 0.0, 0.0],
+                bold: false,
+            })
+        };
+        let line_h = 1.886f32 * 16.0;
+        let pages = vec![Page {
+            uuid: "p0".into(),
+            items: vec![mk("First", 0.0), mk("Second", line_h)],
+            width: 595.28,
+            height: 841.89,
+        }];
+        let out = write_ntb_to_vec(&pages, &doc, "Test").unwrap();
+        let b = bundle_from_archive(&out);
+        let strings: Vec<String> = op_tables(&b)
+            .into_iter()
+            .filter(|&op| b[table_field(&b, op, 4).unwrap()] == PT_INSERT_STRING)
+            .map(|op| {
+                let payload = deref_uoffset(&b, table_field(&b, op, 5).unwrap());
+                read_fb_string(&b, table_field(&b, payload, 1).unwrap())
+            })
+            .collect();
+        assert_eq!(strings, vec!["First", "\n", "Second"]);
+    }
+
+    #[test]
+    fn modify_style_uses_schema_boundaries_in_start_end_order() {
+        let doc = Document::empty();
+        let pages = text_page("Hello", 40.0, 0.0);
+        let out = write_ntb_to_vec(&pages, &doc, "Test").unwrap();
+        let b = bundle_from_archive(&out);
+        let ops = op_tables(&b);
+        let style_op = ops
+            .iter()
+            .copied()
+            .find(|&op| b[table_field(&b, op, 4).unwrap()] == PT_MODIFY_STYLE)
+            .expect("ModifyStyle op");
+        let payload = deref_uoffset(&b, table_field(&b, style_op, 5).unwrap());
+        let start = table_field(&b, payload, 0).expect("start boundary");
+        let end = table_field(&b, payload, 1).expect("end boundary");
+
+        // Boundary is a 16-byte inline struct. With two adjacent boundaries,
+        // end starts exactly 16 bytes after start; the type byte lives at +12
+        // followed by three padding bytes. Bare 12-byte SeqIds used to make
+        // the type byte overlap the next field.
+        assert_eq!(end - start, 16);
+        assert_eq!(&b[start + 13..start + 16], &[0, 0, 0]);
+        assert_eq!(&b[end + 13..end + 16], &[0, 0, 0]);
+        assert_eq!(b[start + 12], BOUNDARY_BEFORE);
+        assert_eq!(b[end + 12], BOUNDARY_AFTER);
+
+        // The styled range covers exactly the inserted string: Before the
+        // first character through After the final character. f0 is start and
+        // f1 is end in the schema (the old writer had them reversed).
+        assert_eq!(u32_at(&b, start + 8), 0);
+        assert_eq!(u32_at(&b, end + 8), 4);
+        assert_eq!(u16_at(&b, start), u16_at(&b, end));
+        assert_eq!(u32_at(&b, start + 4), u32_at(&b, end + 4));
+    }
+
+    #[test]
+    fn nonempty_padding_chains_real_character_anchors() {
+        let doc = Document::empty();
+        let pages = text_page("Lower", 40.0, 100.0);
+        let out = write_ntb_to_vec(&pages, &doc, "Test").unwrap();
+        let b = bundle_from_archive(&out);
+        let ops = op_tables(&b);
+        let inserts: Vec<usize> = ops
+            .iter()
+            .copied()
+            .filter(|&op| b[table_field(&b, op, 4).unwrap()] == PT_INSERT_STRING)
+            .collect();
+        assert_eq!(inserts.len(), 2);
+
+        let first_payload = deref_uoffset(&b, table_field(&b, inserts[0], 5).unwrap());
+        let second_payload = deref_uoffset(&b, table_field(&b, inserts[1], 5).unwrap());
+        assert_eq!(
+            read_fb_string(&b, table_field(&b, first_payload, 1).unwrap()),
+            "\n\n\n\n"
+        );
+        assert_eq!(
+            read_fb_string(&b, table_field(&b, second_payload, 1).unwrap()),
+            "Lower"
+        );
+
+        // The second insert anchors to the fourth newline of the first
+        // insert (index 3), not to an empty or unrelated entity.
+        let first_id = table_field(&b, inserts[0], 0).unwrap();
+        let anchor = table_field(&b, second_payload, 0).expect("text anchor");
+        assert_eq!(u16_at(&b, anchor), u16_at(&b, first_id));
+        assert_eq!(u32_at(&b, anchor + 4), u32_at(&b, first_id + 4));
+        assert_eq!(u32_at(&b, anchor + 8), 3);
+
+        let (_m, _s, _p, _t, _sh, _blocks, note_text) =
+            crate::ntb::parse_bundle_public(&b).unwrap();
+        assert!(note_text.contains("\n\n\n\nLower"), "{note_text:?}");
+    }
+
+    #[test]
+    fn op_timestamps_use_milliseconds_like_the_schema() {
+        let doc = Document::empty();
+        let pages = text_page("Hello", 40.0, 0.0);
+        let out = write_ntb_to_vec(&pages, &doc, "Test").unwrap();
+        let b = bundle_from_archive(&out);
+        let root = u32_at(&b, 0) as usize;
+        let created = u64::from_le_bytes(
+            b[table_field(&b, root, ROOT_F4_TIMESTAMP).unwrap()
+                ..table_field(&b, root, ROOT_F4_TIMESTAMP).unwrap() + 8]
+                .try_into()
+                .unwrap(),
+        );
+        assert!(
+            created < 10_000_000_000_000,
+            "createdAt is not milliseconds"
+        );
+        for op in op_tables(&b) {
+            for fi in [1, 2] {
+                let pos = table_field(&b, op, fi).unwrap();
+                let v = u64::from_le_bytes(b[pos..pos + 8].try_into().unwrap());
+                assert_eq!(v, created);
+            }
         }
     }
 }

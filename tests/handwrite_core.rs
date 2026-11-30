@@ -483,3 +483,48 @@ fn synthesis_reports_missing_without_losing_other_ink() -> Result<()> {
     assert!(output.pages.iter().flat_map(|p| &p.items).count() > 3);
     Ok(())
 }
+
+#[test]
+fn realistic_synthesis_is_deterministic_and_keeps_ink_in_writing_area() -> Result<()> {
+    let (_profile_json, profile) = compile_fake_profile()?;
+    let params = SynthParams {
+        seed: 77,
+        jitter: 0.75,
+        font_size: 21.0,
+        ..SynthParams::default()
+    };
+    let text = "the quick brown fox jumps over a lazy dog\nPack my box with five dozen liquor jugs supercalifragilisticexpialidocious";
+    let a = synthesize(text, &profile, &params);
+    let b = synthesize(text, &profile, &params);
+    assert_eq!(format!("{:?}", a.pages), format!("{:?}", b.pages));
+    assert_eq!(a.missing, b.missing);
+
+    let other = synthesize(
+        text,
+        &profile,
+        &SynthParams {
+            seed: 78,
+            ..params.clone()
+        },
+    );
+    assert_ne!(format!("{:?}", a.pages), format!("{:?}", other.pages));
+
+    let left = params.margin_x - 0.6;
+    let right = params.page_width - params.margin_x + 0.6;
+    let top = params.margin_y - 0.6;
+    let bottom = params.page_height - params.margin_y + 0.6;
+    for page in &a.pages {
+        for item in &page.items {
+            let Item::Stroke(stroke) = item else {
+                continue;
+            };
+            for p in &stroke.points {
+                assert!(
+                    p[0] >= left && p[0] <= right && p[1] >= top && p[1] <= bottom,
+                    "ink point {p:?} outside writing area {left},{top}..{right},{bottom}"
+                );
+            }
+        }
+    }
+    Ok(())
+}

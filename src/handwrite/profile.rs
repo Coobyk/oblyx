@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::handwrite::extract::{ExtractedLine, ExtractionResult, Segment};
 use crate::handwrite::segment::words_for_prompt;
 use crate::handwrite::text::is_lowercase_word;
+use crate::par;
 
 /// User-adjusted extractor output. It intentionally has the same JSON shape
 /// as [`ExtractionResult`]; the editor changes boundary x positions, line
@@ -46,6 +47,14 @@ pub struct GlyphVariant {
     pub source_line: String,
     #[serde(default)]
     pub source_char_index: usize,
+    /// Normalized pen direction at the start of the variant's primary stroke,
+    /// in baseline-relative glyph coordinates. Optional for compatibility with
+    /// v1 profiles; synthesis falls back to deriving it from the strokes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_dir: Option<[f32; 2]>,
+    /// Normalized pen direction at the end of the variant's primary stroke.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_dir: Option<[f32; 2]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -80,6 +89,49 @@ pub struct PenWidthStats {
     pub min: f32,
     pub mean: f32,
     pub max: f32,
+}
+
+/// Quality-control knobs for harvested glyph variants. Distances are symmetric
+/// chamfer distances in normalized x-height units. The defaults intentionally
+/// err on the side of keeping real handwriting variation: only variants far
+/// outside the cluster are rejected, exact repetitions are deduplicated, and
+/// large pools are reduced deterministically by farthest-point sampling.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct VariantQaConfig {
+    pub enabled: bool,
+    pub max_variants: usize,
+    pub cloud_points: usize,
+    /// Below this distance two variants are treated as near-identical.
+    pub dedupe_distance: f32,
+    /// Absolute floor for the adaptive outlier threshold.
+    pub outlier_min_distance: f32,
+    /// Multiplier for the median absolute deviation around the cluster medoid.
+    pub outlier_mad_factor: f32,
+    /// Deterministic reference-sample size used for medoid estimation.
+    pub reference_variants: usize,
+}
+
+impl Default for VariantQaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_variants: 50,
+            cloud_points: 32,
+            dedupe_distance: 0.025,
+            outlier_min_distance: 0.24,
+            outlier_mad_factor: 2.4,
+            reference_variants: 48,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VariantQaReport {
+    pub input: usize,
+    pub output: usize,
+    pub outliers: usize,
+    pub duplicates: usize,
+    pub capped: usize,
 }
 
 #[derive(Clone)]
@@ -320,6 +372,364 @@ fn pen_stats(values: Vec<f32>) -> PenWidthStats {
     }
 }
 
+fn finite_stroke_points(stroke: &NormalizedStroke) -> Vec<[f32; 2]> {
+    stroke
+        .points
+        .iter()
+        .copied()
+        .filter(|p| p[0].is_finite() && p[1].is_finite())
+        .collect()
+}
+
+pub(crate) fn polyline_length(points: &[[f32; 2]]) -> f32 {
+    points
+        .windows(2)
+        .map(|pair| (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]))
+        .sum()
+}
+
+fn resample_polyline(points: &[[f32; 2]], samples: usize) -> Vec<[f32; 2]> {
+    if points.is_empty() || samples == 0 {
+        return Vec::new();
+    }
+    if points.len() == 1 {
+        return vec![points[0]; samples.max(1)];
+    }
+    let mut cumulative = Vec::with_capacity(points.len());
+    let mut total = 0.0;
+    cumulative.push(0.0);
+    for pair in points.windows(2) {
+        total += (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]);
+        cumulative.push(total);
+    }
+    if total <= 1e-6 {
+        return vec![points[0]; samples.max(1)];
+    }
+    let samples = samples.max(2);
+    let mut out = Vec::with_capacity(samples);
+    let mut edge = 0usize;
+    for sample in 0..samples {
+        let target = total * sample as f32 / (samples - 1) as f32;
+        while edge + 1 < cumulative.len() && cumulative[edge + 1] < target {
+            edge += 1;
+        }
+        let next = (edge + 1).min(points.len() - 1);
+        let span = (cumulative[next] - cumulative[edge]).max(1e-6);
+        let t = ((target - cumulative[edge]) / span).clamp(0.0, 1.0);
+        out.push(interp(points[edge], points[next], t));
+    }
+    out
+}
+
+/// Resample all strokes into an arc-length-weighted point cloud. This is the
+/// shape representation used by chamfer QA; stroke order and point density in
+/// the source capture deliberately do not matter.
+pub(crate) fn variant_cloud(strokes: &[NormalizedStroke], cloud_points: usize) -> Vec<[f32; 2]> {
+    let cleaned: Vec<Vec<[f32; 2]>> = strokes
+        .iter()
+        .map(finite_stroke_points)
+        .filter(|pts| !pts.is_empty())
+        .collect();
+    if cleaned.is_empty() || cloud_points == 0 {
+        return Vec::new();
+    }
+    let lengths: Vec<f32> = cleaned.iter().map(|pts| polyline_length(pts)).collect();
+    let total: f32 = lengths.iter().sum();
+    if total <= 1e-6 {
+        return cleaned
+            .iter()
+            .flat_map(|pts| pts.first().copied())
+            .take(cloud_points)
+            .collect();
+    }
+    let mut out = Vec::new();
+    for (pts, len) in cleaned.iter().zip(lengths) {
+        let share = if len <= 1e-6 {
+            1
+        } else {
+            ((cloud_points as f32) * len / total).round().max(2.0) as usize
+        };
+        out.extend(resample_polyline(pts, share));
+    }
+    out
+}
+
+pub(crate) fn chamfer_distance(a: &[[f32; 2]], b: &[[f32; 2]]) -> f32 {
+    if a.is_empty() || b.is_empty() {
+        return f32::INFINITY;
+    }
+    let mean_nearest = |from: &[[f32; 2]], to: &[[f32; 2]]| {
+        let mut sum = 0.0;
+        for p in from {
+            let mut best_sq = f32::INFINITY;
+            for q in to {
+                let dx = p[0] - q[0];
+                let dy = p[1] - q[1];
+                best_sq = best_sq.min(dx * dx + dy * dy);
+            }
+            sum += best_sq.sqrt();
+        }
+        sum / from.len() as f32
+    };
+    0.5 * (mean_nearest(a, b) + mean_nearest(b, a))
+}
+
+fn deterministic_reference_indexes(len: usize, count: usize) -> Vec<usize> {
+    let count = count.min(len).max(1);
+    (0..count).map(|i| i * len / count).collect()
+}
+
+fn cloud_distance_matrix(clouds: &[Vec<[f32; 2]>]) -> Vec<f32> {
+    let n = clouds.len();
+    let rows = par::mapi(clouds, |i, cloud| {
+        (i + 1..n)
+            .map(|j| (j, chamfer_distance(cloud, &clouds[j])))
+            .collect::<Vec<_>>()
+    });
+    let mut matrix = vec![0.0; n * n];
+    for (i, row) in rows.into_iter().enumerate() {
+        for (j, distance) in row {
+            matrix[i * n + j] = distance;
+            matrix[j * n + i] = distance;
+        }
+    }
+    matrix
+}
+
+fn matrix_distance(matrix: &[f32], len: usize, a: usize, b: usize) -> f32 {
+    matrix[a * len + b]
+}
+
+fn medoid_index(matrix: &[f32], len: usize, reference_count: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let refs = deterministic_reference_indexes(len, reference_count);
+    let mut best = 0usize;
+    let mut best_score = f32::INFINITY;
+    for idx in 0..len {
+        let mut distances: Vec<f32> = refs
+            .iter()
+            .copied()
+            .filter(|&r| r != idx)
+            .map(|r| matrix_distance(matrix, len, idx, r))
+            .collect();
+        if distances.is_empty() {
+            distances.push(0.0);
+        }
+        let score = median(distances).unwrap_or(0.0);
+        if score < best_score {
+            best_score = score;
+            best = idx;
+        }
+    }
+    best
+}
+
+fn farthest_point_cap(
+    variants: Vec<GlyphVariant>,
+    matrix: &[f32],
+    max_variants: usize,
+    reference_count: usize,
+) -> (Vec<GlyphVariant>, usize) {
+    let len = variants.len();
+    if len <= max_variants || max_variants == 0 {
+        let capped = len.saturating_sub(max_variants);
+        return (variants, capped);
+    }
+    let seed = medoid_index(matrix, len, reference_count);
+    let mut selected = vec![seed];
+    let mut min_dist: Vec<f32> = (0..len)
+        .map(|idx| matrix_distance(matrix, len, seed, idx))
+        .collect();
+    while selected.len() < max_variants {
+        let mut next = 0usize;
+        let mut farthest = -1.0;
+        for (idx, dist) in min_dist.iter().copied().enumerate() {
+            if !selected.contains(&idx) && dist > farthest {
+                farthest = dist;
+                next = idx;
+            }
+        }
+        selected.push(next);
+        for (idx, dist) in min_dist.iter_mut().enumerate() {
+            *dist = (*dist).min(matrix_distance(matrix, len, next, idx));
+        }
+    }
+    selected.sort_unstable();
+    let out: Vec<GlyphVariant> = selected
+        .into_iter()
+        .map(|idx| variants[idx].clone())
+        .collect();
+    let capped = len.saturating_sub(out.len());
+    (out, capped)
+}
+
+/// Deduplicate, reject chamfer-distance outliers, and cap one glyph's variant
+/// pool. Input order is retained except for the deterministic farthest-point
+/// cap, which orders survivors by ascending original index.
+pub fn curate_variants(
+    variants: Vec<GlyphVariant>,
+    config: VariantQaConfig,
+) -> (Vec<GlyphVariant>, VariantQaReport) {
+    let input = variants.len();
+    let mut report = VariantQaReport {
+        input,
+        output: input,
+        ..VariantQaReport::default()
+    };
+    if !config.enabled || variants.len() <= 1 {
+        return (variants, report);
+    }
+    let cloud_points = config.cloud_points.clamp(8, 96);
+    let max_variants = config.max_variants.max(1);
+    let reference_count = config.reference_variants.clamp(4, 128);
+    let clouds: Vec<Vec<[f32; 2]>> = variants
+        .iter()
+        .map(|v| variant_cloud(&v.strokes, cloud_points))
+        .collect();
+    let matrix = cloud_distance_matrix(&clouds);
+    let len = variants.len();
+
+    let mut survivor_indexes: Vec<usize> = (0..variants.len()).collect();
+    if variants.len() >= 4 {
+        let medoid = medoid_index(&matrix, len, reference_count);
+        let distances: Vec<f32> = (0..len)
+            .map(|idx| matrix_distance(&matrix, len, medoid, idx))
+            .collect();
+        let center = median(distances.clone()).unwrap_or(0.0);
+        let deviations: Vec<f32> = distances.iter().map(|d| (d - center).abs()).collect();
+        let mad = median(deviations).unwrap_or(0.0);
+        let threshold = (center + config.outlier_mad_factor.max(0.5) * mad)
+            .max(config.outlier_min_distance.max(0.0))
+            .max(center * 1.35);
+        survivor_indexes = distances
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, distance)| (*distance <= threshold || idx == medoid).then_some(idx))
+            .collect();
+        report.outliers = variants.len().saturating_sub(survivor_indexes.len());
+    }
+
+    let mut deduped_indexes: Vec<usize> = Vec::with_capacity(survivor_indexes.len());
+    for idx in survivor_indexes {
+        let duplicate = deduped_indexes
+            .iter()
+            .copied()
+            .any(|kept| matrix_distance(&matrix, len, idx, kept) < config.dedupe_distance.max(0.0));
+        if duplicate {
+            report.duplicates += 1;
+        } else {
+            deduped_indexes.push(idx);
+        }
+    }
+
+    let reduced_len = deduped_indexes.len();
+    let mut reduced_matrix = vec![0.0; reduced_len * reduced_len];
+    let mut deduped_variants = Vec::with_capacity(reduced_len);
+    for (reduced_a, &a) in deduped_indexes.iter().enumerate() {
+        deduped_variants.push(variants[a].clone());
+        for (reduced_b, &b) in deduped_indexes.iter().enumerate() {
+            reduced_matrix[reduced_a * reduced_len + reduced_b] =
+                matrix_distance(&matrix, len, a, b);
+        }
+    }
+    let (mut curated, capped) = farthest_point_cap(
+        deduped_variants,
+        &reduced_matrix,
+        max_variants,
+        reference_count,
+    );
+    report.capped = capped;
+    if curated.is_empty()
+        && let Some(first) = variants.into_iter().next()
+    {
+        curated.push(first);
+    }
+    report.output = curated.len();
+    (curated, report)
+}
+
+pub(crate) fn primary_stroke(strokes: &[NormalizedStroke]) -> Option<&NormalizedStroke> {
+    strokes
+        .iter()
+        .filter(|st| !st.points.is_empty())
+        .max_by(|a, b| {
+            polyline_length(&finite_stroke_points(a))
+                .total_cmp(&polyline_length(&finite_stroke_points(b)))
+        })
+}
+
+fn endpoint_direction(points: &[[f32; 2]], at_start: bool) -> Option<[f32; 2]> {
+    if points.len() < 2 {
+        return None;
+    }
+    let total = polyline_length(points);
+    if total <= 1e-6 {
+        return None;
+    }
+    let probe = total.min(0.18).max(total * 0.2);
+    let target = if at_start { probe } else { total - probe };
+    let mut cumulative = 0.0;
+    let mut anchor = points[0];
+    for pair in points.windows(2) {
+        let seg = (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]);
+        if cumulative + seg >= target {
+            let t = if seg > 1e-6 {
+                (target - cumulative) / seg
+            } else {
+                0.0
+            };
+            anchor = interp(pair[0], pair[1], t.clamp(0.0, 1.0));
+            break;
+        }
+        cumulative += seg;
+        anchor = pair[1];
+    }
+    let (a, b) = if at_start {
+        (points[0], anchor)
+    } else {
+        (anchor, *points.last()?)
+    };
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len = dx.hypot(dy);
+    (len > 1e-6).then_some([dx / len, dy / len])
+}
+
+pub fn computed_join_directions(
+    strokes: &[NormalizedStroke],
+) -> (Option<[f32; 2]>, Option<[f32; 2]>) {
+    let Some(stroke) = primary_stroke(strokes) else {
+        return (None, None);
+    };
+    let points = finite_stroke_points(stroke);
+    (
+        endpoint_direction(&points, true),
+        endpoint_direction(&points, false),
+    )
+}
+
+pub(crate) fn variant_entry_dir(variant: &GlyphVariant) -> Option<[f32; 2]> {
+    variant
+        .entry_dir
+        .filter(|v| v.iter().all(|x| x.is_finite()))
+        .or_else(|| computed_join_directions(&variant.strokes).0)
+}
+
+pub(crate) fn variant_exit_dir(variant: &GlyphVariant) -> Option<[f32; 2]> {
+    variant
+        .exit_dir
+        .filter(|v| v.iter().all(|x| x.is_finite()))
+        .or_else(|| computed_join_directions(&variant.strokes).1)
+}
+
+pub(crate) fn variant_endpoints(variant: &GlyphVariant) -> Option<([f32; 2], [f32; 2])> {
+    let stroke = primary_stroke(&variant.strokes)?;
+    let points = finite_stroke_points(stroke);
+    Some((*points.first()?, *points.last()?))
+}
+
 fn estimate_slant(lines: &[ExtractedLine], global_x_height: f32) -> f32 {
     let mut weighted = 0.0;
     let mut weight_total = 0.0;
@@ -420,6 +830,17 @@ fn robust_line_metrics(line: &ExtractedLine, global_xh: f32) -> (f32, f32, f32) 
 
 /// Compile adjusted extraction data into a portable handwriting profile.
 pub fn compile_adjusted(adjusted: &AdjustedExtraction, id: &str) -> Result<Profile> {
+    compile_adjusted_with_qa(adjusted, id, VariantQaConfig::default())
+}
+
+/// Compile adjusted extraction data with explicit variant quality-control
+/// settings. Import tools and tests can tune the thresholds; the normal JSON
+/// boundary intentionally keeps the deterministic defaults.
+pub fn compile_adjusted_with_qa(
+    adjusted: &AdjustedExtraction,
+    id: &str,
+    qa: VariantQaConfig,
+) -> Result<Profile> {
     if adjusted.lines.is_empty() {
         bail!("adjusted extraction contains no lines");
     }
@@ -478,6 +899,7 @@ pub fn compile_adjusted(adjusted: &AdjustedExtraction, id: &str) -> Result<Profi
             if strokes.is_empty() {
                 continue;
             }
+            let (entry_dir, exit_dir) = computed_join_directions(&strokes);
             glyphs
                 .entry(seg.ch.clone())
                 .or_default()
@@ -486,6 +908,8 @@ pub fn compile_adjusted(adjusted: &AdjustedExtraction, id: &str) -> Result<Profi
                     width: ((seg.x1 - seg.x0) / xh).max(0.05),
                     source_line: line.line_id.clone(),
                     source_char_index: seg.char_index,
+                    entry_dir,
+                    exit_dir,
                 });
         }
 
@@ -547,13 +971,18 @@ pub fn compile_adjusted(adjusted: &AdjustedExtraction, id: &str) -> Result<Profi
         pen_width: pen_stats(pen_values),
     };
 
+    let glyphs = glyphs
+        .into_iter()
+        .filter_map(|(ch, variants)| {
+            let (variants, _) = curate_variants(variants, qa);
+            (!variants.is_empty()).then_some(GlyphEntry { ch, variants })
+        })
+        .collect();
+
     Ok(Profile {
         version: PROFILE_VERSION,
         id: id.to_string(),
-        glyphs: glyphs
-            .into_iter()
-            .map(|(ch, variants)| GlyphEntry { ch, variants })
-            .collect(),
+        glyphs,
         words: words.into_values().collect(),
         metrics,
     })
@@ -686,6 +1115,8 @@ mod tests {
         assert!(t_max_x <= 1.0);
         assert!(i.variants[0].strokes.len() >= 2);
         assert!(profile.words.iter().any(|w| w.word == "ti"));
+        assert!(t.variants[0].entry_dir.is_some());
+        assert!(t.variants[0].exit_dir.is_some());
     }
 
     #[test]
@@ -706,5 +1137,73 @@ mod tests {
         assert!(!profile.glyphs.iter().any(|g| g.ch == "t"));
         assert!(profile.glyphs.iter().any(|g| g.ch == "i"));
         assert!(!profile.words.iter().any(|w| w.word == "ti"));
+    }
+
+    fn qa_variant(points: &[[f32; 2]], index: usize) -> GlyphVariant {
+        GlyphVariant {
+            strokes: vec![NormalizedStroke {
+                points: points.to_vec(),
+                width: 0.08,
+            }],
+            width: 0.8,
+            source_line: "qa".into(),
+            source_char_index: index,
+            entry_dir: None,
+            exit_dir: None,
+        }
+    }
+
+    #[test]
+    fn v1_variant_json_without_join_metadata_still_parses() {
+        let json = serde_json::json!({
+            "strokes": [{"points": [[0.0, 0.0], [0.5, -0.8]], "width": 0.08}],
+            "width": 0.7,
+            "source_line": "old",
+            "source_char_index": 0
+        });
+        let variant: GlyphVariant = serde_json::from_value(json).unwrap();
+        assert_eq!(variant.entry_dir, None);
+        assert_eq!(variant.exit_dir, None);
+        let serialized = serde_json::to_value(&variant).unwrap();
+        assert!(serialized.get("entry_dir").is_none());
+        assert!(serialized.get("exit_dir").is_none());
+    }
+
+    #[test]
+    fn variant_qa_rejects_outliers_and_deduplicates_near_copies() {
+        let base = [[0.0, 0.0], [0.35, -0.02], [0.7, 0.0]];
+        let variants = vec![
+            qa_variant(&base, 0),
+            qa_variant(&[[0.004, 0.002], [0.354, -0.018], [0.704, 0.002]], 1),
+            qa_variant(&[[0.0, 0.008], [0.35, -0.012], [0.7, 0.008]], 2),
+            qa_variant(&base, 3),
+            qa_variant(&[[0.0, 0.0], [0.0, -0.45], [0.0, -0.9]], 4),
+        ];
+        let (curated, report) = curate_variants(variants, VariantQaConfig::default());
+        assert_eq!(report.input, 5);
+        assert_eq!(report.outliers, 1, "report {report:?}");
+        assert_eq!(report.duplicates, 3, "report {report:?}");
+        assert_eq!(curated.len(), 1, "report {report:?}");
+    }
+
+    #[test]
+    fn variant_qa_caps_large_pools_at_configured_diverse_count() {
+        let variants: Vec<GlyphVariant> = (0..64)
+            .map(|i| {
+                let y = (i % 8) as f32 * 0.03;
+                let bend = (i / 8) as f32 * 0.025;
+                qa_variant(&[[0.0, y], [0.35, y - bend], [0.7, y + bend * 0.3]], i)
+            })
+            .collect();
+        let config = VariantQaConfig {
+            max_variants: 17,
+            dedupe_distance: 0.0,
+            outlier_min_distance: 99.0,
+            ..VariantQaConfig::default()
+        };
+        let (curated, report) = curate_variants(variants, config);
+        assert_eq!(curated.len(), 17);
+        assert_eq!(report.capped, 64 - 17);
+        assert_eq!(report.outliers, 0);
     }
 }
