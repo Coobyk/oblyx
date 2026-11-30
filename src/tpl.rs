@@ -231,20 +231,15 @@ fn standard_geometry(values: &[Tv]) -> Option<StrokeGeometry> {
     }
     let dash = match values.get(6) {
         Some(Tv::Arr(items)) => {
-            let mut floats = items
+            let floats: Vec<f32> = items
                 .iter()
                 .filter_map(|x| match x {
-                    Tv::Float(v) => Some(*v),
+                    Tv::Float(v) => Some(f64::from_bits(*v) as f32),
                     _ => None,
                 })
-                .collect::<Vec<_>>();
-            floats.truncate(2);
-            let pair: Vec<f32> = floats
-                .iter()
-                .flat_map(|v| [f32::from_bits(*v as u32), f32::from_bits((*v >> 32) as u32)])
                 .collect();
-            if pair.len() == 4 {
-                let (seg, gap) = (pair[0], pair[2]);
+            if floats.len() >= 2 {
+                let (seg, gap) = (floats[0], floats[1]);
                 if seg.is_finite() && gap.is_finite() && seg >= 0.0 && gap > 0.0 {
                     Some([seg, gap])
                 } else {
@@ -318,10 +313,16 @@ pub fn polyline(starts: &[[f32; 2]], segments: &[[f32; 4]]) -> Vec<[f32; 2]> {
     };
     pts.push(*first);
     for s in segments {
-        if let Some(last) = pts.last()
-            && ((last[0] - s[0]).abs() > 1e-3 || (last[1] - s[1]).abs() > 1e-3)
-        {
-            pts.push([s[0], s[1]]);
+        if let Some(last) = pts.last() {
+            let end = [s[2], s[3]];
+            let midpoint_control = [(last[0] + end[0]) * 0.5, (last[1] + end[1]) * 0.5];
+            let is_midpoint_control = (midpoint_control[0] - s[0]).abs() <= 1e-3
+                && (midpoint_control[1] - s[1]).abs() <= 1e-3;
+            if !is_midpoint_control
+                && ((last[0] - s[0]).abs() > 1e-3 || (last[1] - s[1]).abs() > 1e-3)
+            {
+                pts.push([s[0], s[1]]);
+            }
         }
         pts.push([s[2], s[3]]);
     }
@@ -360,9 +361,10 @@ fn push_f(out: &mut Vec<u8>, bits: u64) {
 
 /// Encode a polyline as a standard-width TPL stroke image.
 ///
-/// Layout follows [`STROKE_FORMAT`]: version v=0, width u=bits, flags A(v),
-/// starts A(S(u,u)), segments A(S(u,u,u,u)), pad v=0, dash A(f)=empty.
-/// Flags are 0 for the first point (move) and 1 for each subsequent segment.
+/// Layout follows [`STROKE_FORMAT`]: version v=2, width u=bits, flags A(v),
+/// starts A(S(u,u)), midpoint-controlled quadratic segments A(S(u,u,u,u)),
+/// round line cap v=1, dash A(f). Flags are 0 for the first point (move) and
+/// 1 for each subsequent segment.
 pub fn encode_stroke(points: &[[f32; 2]], width: f32, dash: Option<[f32; 2]>) -> Vec<u8> {
     let width_bits = if width.is_finite() && width > 0.0 {
         width.to_bits()
@@ -373,15 +375,26 @@ pub fn encode_stroke(points: &[[f32; 2]], width: f32, dash: Option<[f32; 2]>) ->
     let starts: Vec<[f32; 2]> = points.first().copied().into_iter().collect();
     let segments: Vec<[f32; 4]> = points
         .windows(2)
-        .map(|w| [w[0][0], w[0][1], w[1][0], w[1][1]])
+        .map(|w| {
+            [
+                (w[0][0] + w[1][0]) * 0.5,
+                (w[0][1] + w[1][1]) * 0.5,
+                w[1][0],
+                w[1][1],
+            ]
+        })
         .collect();
-    let flags: Vec<u16> = std::iter::once(0u16)
-        .chain(std::iter::repeat_n(1u16, segments.len()))
-        .collect();
+    let flags: Vec<u16> = if starts.is_empty() {
+        Vec::new()
+    } else {
+        std::iter::once(0u16)
+            .chain(std::iter::repeat_n(1u16, segments.len()))
+            .collect()
+    };
 
     let mut p = Vec::new();
-    // values[0]: v = 0
-    push_v(&mut p, 0);
+    // values[0]: v = 2
+    push_v(&mut p, 2);
     // values[1]: u = width bits
     push_u(&mut p, width_bits);
     // values[2]: A(v) = flags
@@ -403,16 +416,14 @@ pub fn encode_stroke(points: &[[f32; 2]], width: f32, dash: Option<[f32; 2]>) ->
         push_u(&mut p, s[2].to_bits());
         push_u(&mut p, s[3].to_bits());
     }
-    // values[5]: v = 0
-    push_v(&mut p, 0);
+    // values[5]: v = 1 (round line cap)
+    push_v(&mut p, 1);
     // values[6]: A(f) = dash
     match dash {
         Some([seg, gap]) => {
-            push_u(&mut p, 1);
-            push_f(
-                &mut p,
-                ((seg.to_bits() as u64) << 32) | gap.to_bits() as u64,
-            );
+            push_u(&mut p, 2);
+            push_f(&mut p, (seg as f64).to_bits());
+            push_f(&mut p, (gap as f64).to_bits());
         }
         None => {
             push_u(&mut p, 0);
@@ -524,4 +535,111 @@ pub fn vector_fill_geometry(img: &[u8]) -> Result<Option<Contours>> {
         return Ok(None);
     }
     Ok(Some((contours, colored)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn int(v: &Tv) -> u64 {
+        match v {
+            Tv::Int(i) => *i,
+            Tv::Float(i) => *i,
+            _ => panic!("expected scalar"),
+        }
+    }
+
+    fn array(v: &Tv) -> &[Tv] {
+        match v {
+            Tv::Arr(items) => items,
+            _ => panic!("expected array"),
+        }
+    }
+
+    fn row(v: &Tv) -> Vec<u64> {
+        v.as_slice().iter().map(int).collect()
+    }
+
+    #[test]
+    fn tpl_f_is_f64() {
+        let img = build_tpl("f", &1.5f64.to_bits().to_le_bytes());
+        let (fmt, values) = decode_tpl(&img).unwrap();
+        assert_eq!(fmt, "f");
+        assert!(matches!(values.as_slice(), [Tv::Float(bits)] if *bits == 1.5f64.to_bits()));
+    }
+
+    #[test]
+    fn encode_stroke_matches_importable_layout() {
+        let points = [[0.0, 0.0], [10.0, 20.0], [20.0, 0.0]];
+        let img = encode_stroke(&points, 2.0, None);
+        let (fmt, values) = decode_tpl(&img).unwrap();
+        assert_eq!(fmt, STROKE_FORMAT);
+        assert_eq!(values.len(), 7);
+        assert_eq!(values[0].as_u32(), 2);
+        assert_eq!(values[1].as_u32(), 2.0f32.to_bits());
+        assert_eq!(
+            array(&values[2])
+                .iter()
+                .map(|v| v.as_u32())
+                .collect::<Vec<_>>(),
+            vec![0, 1, 1]
+        );
+        assert_eq!(
+            row(&array(&values[3])[0]),
+            vec![0.0f32.to_bits() as u64, 0.0f32.to_bits() as u64]
+        );
+        let segments = array(&values[4]);
+        assert_eq!(segments.len(), 2);
+        assert_eq!(
+            row(&segments[0]),
+            vec![
+                5.0f32.to_bits() as u64,
+                10.0f32.to_bits() as u64,
+                10.0f32.to_bits() as u64,
+                20.0f32.to_bits() as u64,
+            ]
+        );
+        assert_eq!(
+            row(&segments[1]),
+            vec![
+                15.0f32.to_bits() as u64,
+                10.0f32.to_bits() as u64,
+                20.0f32.to_bits() as u64,
+                0.0f32.to_bits() as u64,
+            ]
+        );
+        assert_eq!(values[5].as_u32(), 1);
+        assert!(array(&values[6]).is_empty());
+    }
+
+    #[test]
+    fn encode_stroke_roundtrips_exact_points() {
+        let points = [[1.25, 2.5], [10.0, 20.0], [20.5, 0.25], [30.0, 12.75]];
+        let img = encode_stroke(&points, 2.0, None);
+        let geom = stroke_geometry(&img).unwrap().unwrap();
+        assert_eq!(geom.width_bits, 2.0f32.to_bits());
+        assert_eq!(polyline(&geom.starts, &geom.segments), points);
+    }
+
+    #[test]
+    fn dash_roundtrips_as_two_f64_values() {
+        let points = [[0.0, 0.0], [10.0, 0.0]];
+        let img = encode_stroke(&points, 2.0, Some([2.5, 4.0]));
+        let (_, values) = decode_tpl(&img).unwrap();
+        let dash_values = array(&values[6]);
+        assert_eq!(dash_values.len(), 2);
+        assert_eq!(int(&dash_values[0]), (2.5f64).to_bits());
+        assert_eq!(int(&dash_values[1]), (4.0f64).to_bits());
+        let geom = stroke_geometry(&img).unwrap().unwrap();
+        assert_eq!(geom.dash, Some([2.5, 4.0]));
+    }
+
+    #[test]
+    fn empty_stroke_has_no_orphan_move_flag() {
+        let img = encode_stroke(&[], 2.0, None);
+        let (_, values) = decode_tpl(&img).unwrap();
+        assert!(array(&values[2]).is_empty());
+        assert!(array(&values[3]).is_empty());
+        assert!(array(&values[4]).is_empty());
+    }
 }

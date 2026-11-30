@@ -177,7 +177,7 @@ async function handleFontedMessage(msg) {
 async function init() {
   // Query string is the wasm hash. worker.js revalidates; the wasm file is
   // cached, so a new worker must not keep calling exports the cached module lacks.
-  const resp = await fetch("oblyx_web.wasm?v=a97ecfc3bc55");
+  const resp = await fetch("oblyx_web.wasm?v=1d67631701e5");
   if (!resp.ok) throw new Error(`wasm download failed: HTTP ${resp.status}`);
   const imports = {
     oblyx: {

@@ -2,44 +2,51 @@
 //!
 //! Serialises the portable [`Page`]/[`Item`] IR back into a GoodNotes zip
 //! archive: schema, page/attachment/event indexes, per-page record streams
-//! and raw attachment bytes. Strokes are encoded via TPL → stored-bv4 →
-//! kind-7 content records; images via kind-1 placements; shapes via kind-9
-//! frames; text via kind-21 textboxes. UUIDs and clocks are regenerated
+//! and raw attachment bytes. Strokes are encoded via TPL → `bv41` LZ4 →
+//! kind-7 content records; images via kind-1 placements; shapes and text via
+//! kind-21 serialized-shape records. UUIDs and clocks are regenerated
 //! (the IR does not carry the originals), so output is semantically
 //! equivalent but not byte-identical to the source.
 //!
-//! The writer targets schema 35 and emits the minimum member set the reader
-//! (`Document::load`) requires plus the auxiliary members GoodNotes expects
-//! (`document.info.pb`, `index.search.pb`, `search/*` stubs).
+//! The writer targets schema 24 and the container layout/record lifecycle of
+//! known iOS-importable GoodNotes notebooks.
 
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
-use crate::bv4::compress_bv4_stored;
-use crate::doc::{Document, Item, Page, ShapeKind, Stroke};
+use crate::bv4::compress_bv4;
+use crate::doc::{Document, GN_DPI_SCALE, Item, Page, ShapeKind, Stroke, TextBox};
 use crate::pbw::*;
 use crate::tpl;
 
-/// Document id observed in every real sample.
-const DOC_ID: u64 = 754_340_535_263_529_922;
-
-/// Fixed wrapper constants observed in samples.
+/// Document id observed in the schema-24 reference archive.
+const DOC_ID: u64 = 5_891_318_924_945_854_415;
+const SCHEMA_VERSION: u64 = 24;
 const WRAPPER_14: u64 = 5381;
-const WRAPPER_16: u64 = 24;
+const EVENT_CLOCK_SEQ: u64 = 1;
+const NOTE_CLOCK_SEQ: u64 = 2;
+const ZINDEX_BATCH: u64 = 256_655_486;
+/// Deterministic epoch-milliseconds base used in event metadata. wasm has no
+/// wall clock, and GoodNotes only requires monotonic plausible timestamps.
+const EVENT_TIME_MS: u64 = 1_795_591_581_452;
+const THUMBNAIL_WIDTH: f32 = 298.0;
 
 /// Deterministic UUID + clock generator so writes are reproducible.
 struct IdGen {
-    counter: u64,
+    uuid_counter: u64,
+    clock_counter: u64,
     actor: u64,
 }
 
 impl IdGen {
     fn new() -> Self {
         Self {
-            counter: 1,
+            uuid_counter: 1,
+            clock_counter: 1,
             actor: 0xABCDEF01,
         }
     }
@@ -50,48 +57,60 @@ impl IdGen {
     /// generator or other pages.
     fn for_page(idx: usize) -> Self {
         Self {
-            counter: 1,
+            uuid_counter: 1,
+            clock_counter: 1,
             actor: 0xABCDEF01u64.wrapping_add(1 + idx as u64),
         }
     }
 
     /// Mint a 36-char uppercase hyphenated UUID from the counter.
     fn uuid(&mut self) -> String {
-        let c = self.counter;
-        self.counter += 1;
+        let c = self.uuid_counter;
+        self.uuid_counter += 1;
         format!("{c:08X}-0000-4000-8000-{:012X}", self.actor & 0xFFFF_FFFF)
     }
 
-    /// Hybrid clock `{1: counter, 2: actor}` as a protobuf sub-message.
-    fn clock_msg(&mut self) -> Vec<u8> {
-        let c = self.counter;
-        self.counter += 1;
+    fn clock_with_seq(&mut self, seq: u64) -> Vec<u8> {
+        let n = self.clock_counter;
+        self.clock_counter += 1;
+        let actor = self
+            .actor
+            .wrapping_add(n.wrapping_mul(0x9E37_79B1))
+            .wrapping_add(0x1000_0000);
         let mut out = Vec::new();
-        write_varint_field(&mut out, 1, c);
-        write_varint_field(&mut out, 2, self.actor);
+        write_varint_field(&mut out, 1, seq);
+        write_varint_field(&mut out, 2, actor);
         out
     }
 
-    /// Monotonic LSN for wrapper field 9.
-    fn lsn(&mut self) -> u64 {
-        let v = self.counter;
-        self.counter += 1;
-        v
+    fn event_clock(&mut self) -> Vec<u8> {
+        self.clock_with_seq(EVENT_CLOCK_SEQ)
+    }
+
+    fn note_clock(&mut self) -> Vec<u8> {
+        self.clock_with_seq(NOTE_CLOCK_SEQ)
     }
 }
 
-/// Encode a wrapper record: `{1: uuid, 2: clock, 8: doc_id, 9: lsn, 14: 5381, 16: 24}`.
-fn wrapper_rec(ids: &mut IdGen, obj_uuid: &str) -> Vec<u8> {
-    let clock = ids.clock_msg();
-    let lsn = ids.lsn();
+/// Encode a wrapper record: `{1: uuid, 2: clock, 8: doc_id, 9: ordinal, 14: 5381, 16: 24}`.
+fn wrapper_rec(obj_uuid: &str, clock: &[u8], ordinal: u64) -> Vec<u8> {
     let mut w = Vec::new();
     write_bytes_field(&mut w, 1, obj_uuid.as_bytes());
-    write_bytes_field(&mut w, 2, &clock);
+    write_bytes_field(&mut w, 2, clock);
     write_varint_field(&mut w, 8, DOC_ID);
-    write_varint_field(&mut w, 9, lsn);
+    write_varint_field(&mut w, 9, ordinal);
     write_varint_field(&mut w, 14, WRAPPER_14);
-    write_varint_field(&mut w, 16, WRAPPER_16);
+    write_varint_field(&mut w, 16, SCHEMA_VERSION);
     w
+}
+
+fn notes_zindex(ordinal: u64) -> Vec<u8> {
+    let mut inner = Vec::new();
+    write_varint_field(&mut inner, 1, ordinal);
+    write_varint_field(&mut inner, 2, ZINDEX_BATCH);
+    let mut out = Vec::new();
+    write_bytes_field(&mut out, 1, &inner);
+    out
 }
 
 /// Colour sub-message `{1:R,2:G,3:B,4:A}` with f32-bit channels.
@@ -104,21 +123,23 @@ fn color_msg(rgba: &[f32; 4]) -> Vec<u8> {
     c
 }
 
-/// Encode a stroke as a kind-7 content record. Returns the object uuid so
-/// the caller can build a matching wrapper.
-fn stroke_content(ids: &mut IdGen, obj_uuid: &str, stroke: &Stroke) -> Vec<u8> {
+/// Encode a stroke as a kind-7 content record using the schema-24 envelope.
+fn stroke_content(obj_uuid: &str, stroke: &Stroke, clock: &[u8], ordinal: u64) -> Vec<u8> {
     let tpl_img = tpl::encode_stroke(&stroke.points, stroke.width, stroke.dash);
-    let blob = compress_bv4_stored(&tpl_img);
+    let blob = compress_bv4(&tpl_img);
     let color = color_msg(&stroke.rgba);
-    let clock = ids.clock_msg();
-    let clock2 = ids.clock_msg();
+    let zindex = notes_zindex(ordinal);
 
     let mut inner = Vec::new();
     write_bytes_field(&mut inner, 1, obj_uuid.as_bytes());
     write_bytes_field(&mut inner, 2, &blob);
     write_bytes_field(&mut inner, 4, &color);
-    write_bytes_field(&mut inner, 7, &clock);
-    write_bytes_field(&mut inner, 15, &clock2);
+    write_bytes_field(&mut inner, 6, b"");
+    write_bytes_field(&mut inner, 7, &zindex);
+    write_bytes_field(&mut inner, 9, b"");
+    write_bytes_field(&mut inner, 15, clock);
+    write_bytes_field(&mut inner, 20, b"");
+    write_varint_field(&mut inner, 21, SCHEMA_VERSION);
 
     let mut rec = Vec::new();
     write_bytes_field(&mut rec, 7, &inner);
@@ -126,14 +147,17 @@ fn stroke_content(ids: &mut IdGen, obj_uuid: &str, stroke: &Stroke) -> Vec<u8> {
 }
 
 /// Encode an image placement as a kind-1 content record.
+#[allow(clippy::too_many_arguments)]
 fn image_content(
-    ids: &mut IdGen,
     obj_uuid: &str,
     att_uuid: &str,
     x: f32,
     y: f32,
     w: f32,
     h: f32,
+    clock: &[u8],
+    ordinal: u64,
+    format: u64,
 ) -> Vec<u8> {
     let mut pt_xy = Vec::new();
     write_f32_field(&mut pt_xy, 1, x);
@@ -145,101 +169,257 @@ fn image_content(
     write_bytes_field(&mut frame, 1, &pt_xy);
     write_bytes_field(&mut frame, 2, &pt_wh);
 
-    let clock = ids.clock_msg();
+    let mut center = Vec::new();
+    write_f32_field(&mut center, 1, x + w * 0.5);
+    write_f32_field(&mut center, 2, y + h * 0.5);
+    let mut actual = Vec::new();
+    write_bytes_field(&mut actual, 1, &center);
+    write_bytes_field(&mut actual, 2, &pt_wh);
+    write_f32_field(&mut actual, 3, 0.0);
+    let zindex = notes_zindex(ordinal);
+
     let mut inner = Vec::new();
     write_bytes_field(&mut inner, 1, obj_uuid.as_bytes());
     write_bytes_field(&mut inner, 2, &frame);
+    write_bytes_field(&mut inner, 3, &actual);
     write_bytes_field(&mut inner, 4, att_uuid.as_bytes());
-    write_bytes_field(&mut inner, 15, &clock);
-    write_varint_field(&mut inner, 18, WRAPPER_16);
+    write_bytes_field(&mut inner, 5, &zindex);
+    write_varint_field(&mut inner, 6, format);
+    write_bytes_field(&mut inner, 15, clock);
+    write_varint_field(&mut inner, 18, SCHEMA_VERSION);
 
     let mut rec = Vec::new();
     write_bytes_field(&mut rec, 1, &inner);
     rec
 }
 
-/// Encode a shape as a kind-9 frame content record (fill + stroke).
+/// Encode a vector shape as a kind-21 SerializedShapeNotesItem.
 #[allow(clippy::too_many_arguments)]
 fn shape_content(
-    ids: &mut IdGen,
     obj_uuid: &str,
     kind: ShapeKind,
     x: f32,
     y: f32,
     w: f32,
     h: f32,
+    points: &[[f32; 2]],
+    rotation: f32,
     fill: &[f32; 4],
     stroke: &[f32; 4],
     width: f32,
+    dash: Option<[f32; 2]>,
+    radius: f32,
+    clock: &[u8],
+    ordinal: u64,
 ) -> Vec<u8> {
-    // IR Ellipse uses centre + radii; Rect uses top-left + full size.
-    let (fx, fy) = match kind {
-        ShapeKind::Ellipse => (x, y),
-        _ => (x + w * 0.5, y + h * 0.5),
+    let (rx, ry, rw, rh) = match kind {
+        ShapeKind::Ellipse => (x - w, y - h, w * 2.0, h * 2.0),
+        _ => (x, y, w, h),
     };
-    let mut pt_c = Vec::new();
-    write_f32_field(&mut pt_c, 1, fx);
-    write_f32_field(&mut pt_c, 2, fy);
-    let mut pt_s = Vec::new();
-    write_f32_field(&mut pt_s, 1, w);
-    write_f32_field(&mut pt_s, 2, h);
-    let mut frame = Vec::new();
-    write_bytes_field(&mut frame, 1, &pt_c);
-    write_bytes_field(&mut frame, 2, &pt_s);
+    let transform = shape_transform_rotated(rx, ry, rotation);
+    let sizing = fixed_width_auto_height(rw, rh);
+    let zindex = notes_zindex(ordinal);
 
-    let fill_msg = color_msg(fill);
-    let stroke_msg = color_msg(stroke);
-    let clock = ids.clock_msg();
+    let mut geometry = Vec::new();
+    match kind {
+        ShapeKind::Rect => {
+            if radius.is_finite() && radius > 0.0 {
+                let mut rounded = Vec::new();
+                write_f32_field(&mut rounded, 1, radius);
+                write_bytes_field(&mut geometry, 1, &rounded);
+            } else {
+                write_bytes_field(&mut geometry, 1, b"");
+            }
+        }
+        ShapeKind::Ellipse => {
+            let mut center = Vec::new();
+            write_f32_field(&mut center, 1, 0.5);
+            write_f32_field(&mut center, 2, 0.5);
+            let mut radii = Vec::new();
+            write_f32_field(&mut radii, 1, 0.5);
+            write_f32_field(&mut radii, 2, 0.5);
+            let mut ellipse = Vec::new();
+            write_bytes_field(&mut ellipse, 1, &center);
+            write_bytes_field(&mut ellipse, 2, &radii);
+            write_f32_field(&mut ellipse, 3, 0.0);
+            write_bytes_field(&mut geometry, 2, &ellipse);
+        }
+        ShapeKind::Triangle | ShapeKind::Diamond | ShapeKind::Polygon => {
+            let unit_points: Vec<[f32; 2]> = match kind {
+                ShapeKind::Triangle => vec![[0.5, 0.0], [0.0, 1.0], [1.0, 1.0]],
+                ShapeKind::Diamond => vec![[0.5, 0.0], [1.0, 0.5], [0.5, 1.0], [0.0, 0.5]],
+                ShapeKind::Polygon => {
+                    let mut pts = points.to_vec();
+                    if pts.len() > 1 && pts.first() == pts.last() {
+                        pts.pop();
+                    }
+                    pts.into_iter()
+                        .map(|[px, py]| {
+                            [
+                                if rw > 0.0 { (px - rx) / rw } else { 0.0 },
+                                if rh > 0.0 { (py - ry) / rh } else { 0.0 },
+                            ]
+                        })
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+            let mut contour = Vec::new();
+            for [ux, uy] in unit_points {
+                let mut location = Vec::new();
+                write_f32_field(&mut location, 1, ux);
+                write_f32_field(&mut location, 2, uy);
+                let mut point = Vec::new();
+                write_bytes_field(&mut point, 1, &location);
+                write_varint_field(&mut point, 2, 1);
+                write_bytes_field(&mut contour, 1, &point);
+            }
+            write_varint_field(&mut contour, 2, 1);
+            let mut hobby = Vec::new();
+            write_bytes_field(&mut hobby, 1, &contour);
+            write_bytes_field(&mut geometry, 3, &hobby);
+        }
+    }
+
+    let fill_color = color_msg(fill);
+    let mut fill_shading = Vec::new();
+    write_bytes_field(&mut fill_shading, 1, &fill_color);
+    let mut fill_msg = Vec::new();
+    write_bytes_field(&mut fill_msg, 1, &fill_shading);
+
+    let stroke_color = color_msg(stroke);
+    let mut stroke_shading = Vec::new();
+    write_bytes_field(&mut stroke_shading, 1, &stroke_color);
+    let mut pattern = Vec::new();
+    if let Some([seg, gap]) = dash {
+        let mut dashed = Vec::new();
+        write_f32_field(&mut dashed, 1, seg);
+        write_f32_field(&mut dashed, 2, gap);
+        write_bytes_field(&mut pattern, 2, &dashed);
+    } else {
+        write_bytes_field(&mut pattern, 1, b"");
+    }
+    let mut stroke_msg = Vec::new();
+    write_f32_field(&mut stroke_msg, 1, width);
+    write_bytes_field(&mut stroke_msg, 2, &pattern);
+    write_bytes_field(&mut stroke_msg, 3, &stroke_shading);
+    let empty_text = rich_text_raw("", rw, rh, None, 12.0, false);
 
     let mut inner = Vec::new();
     write_bytes_field(&mut inner, 1, obj_uuid.as_bytes());
-    write_bytes_field(&mut inner, 2, &frame);
-    write_bytes_field(&mut inner, 7, &fill_msg);
-    write_bytes_field(&mut inner, 5, &stroke_msg);
-    write_f32_field(&mut inner, 31, width);
-    write_bytes_field(&mut inner, 15, &clock);
+    write_varint_field(&mut inner, 2, SCHEMA_VERSION);
+    write_bytes_field(&mut inner, 3, clock);
+    write_bytes_field(&mut inner, 7, &zindex);
+    write_varint_field(&mut inner, 9, 1);
+    write_bytes_field(&mut inner, 20, &transform);
+    write_bytes_field(&mut inner, 21, &sizing);
+    write_bytes_field(&mut inner, 22, &geometry);
+    write_bytes_field(&mut inner, 30, &fill_msg);
+    write_bytes_field(&mut inner, 31, &stroke_msg);
+    write_bytes_field(&mut inner, 32, &empty_text);
 
     let mut rec = Vec::new();
-    write_bytes_field(&mut rec, 9, &inner);
+    write_bytes_field(&mut rec, 21, &inner);
     rec
 }
 
 /// Encode a text box as a kind-21 content record.
-fn text_content(
-    ids: &mut IdGen,
-    obj_uuid: &str,
+fn rich_text_raw(
     text: &str,
-    x: f32,
-    y: f32,
     w: f32,
     h: f32,
+    font: Option<&str>,
+    font_size: f32,
+    bold: bool,
 ) -> Vec<u8> {
-    let clock = ids.clock_msg();
+    let mut inline = Vec::new();
+    if let Some(font) = font.filter(|s| !s.is_empty()) {
+        write_bytes_field(&mut inline, 30, font.as_bytes());
+    }
+    if font_size.is_finite() && font_size > 0.0 {
+        write_f32_field(&mut inline, 40, font_size);
+    }
+    if bold {
+        write_varint_field(&mut inline, 60, 700);
+    }
 
+    // The compressed plaintext is a tiny protobuf paragraph tree:
+    // repeated field 1 paragraphs, each with text in field 1 and optional
+    // inline attributes in field 2.
     let mut blocks = Vec::new();
-    let mut block = Vec::new();
-    let mut inner1 = Vec::new();
-    write_bytes_field(&mut inner1, 1, text.as_bytes());
-    write_bytes_field(&mut block, 1, &inner1);
-    write_bytes_field(&mut blocks, 1, &block);
-    let blob = compress_bv4_stored(&blocks);
-    let mut text_field = Vec::new();
-    write_bytes_field(&mut text_field, 2, &blob);
-    write_varint_field(&mut text_field, 4, 1);
+    let mut paragraph = Vec::new();
+    write_bytes_field(&mut paragraph, 1, text.as_bytes());
+    if !inline.is_empty() {
+        write_bytes_field(&mut paragraph, 2, &inline);
+    }
+    write_bytes_field(&mut blocks, 1, &paragraph);
+    let blob = compress_bv4(&blocks);
 
-    let mut pos = Vec::new();
-    write_f32_field(&mut pos, 1, x);
-    write_f32_field(&mut pos, 2, y);
+    let mut raw = Vec::new();
+    write_bytes_field(&mut raw, 2, &blob);
+    write_varint_field(&mut raw, 4, 1);
     let mut size = Vec::new();
     write_f32_field(&mut size, 1, w);
     write_f32_field(&mut size, 2, h);
+    let mut padding = Vec::new();
+    write_f32_field(&mut padding, 1, 10.0);
+    write_f32_field(&mut padding, 2, 10.0);
+    write_f32_field(&mut padding, 3, 10.0);
+    write_f32_field(&mut padding, 4, 10.0);
+
+    let mut out = Vec::new();
+    write_bytes_field(&mut out, 1, &raw);
+    write_bytes_field(&mut out, 2, &size);
+    if !inline.is_empty() {
+        let mut default_attrs = Vec::new();
+        write_bytes_field(&mut default_attrs, 1, &inline);
+        write_bytes_field(&mut out, 5, &default_attrs);
+    }
+    write_bytes_field(&mut out, 10, &padding);
+    out
+}
+
+fn fixed_width_auto_height(w: f32, h: f32) -> Vec<u8> {
+    let mut auto = Vec::new();
+    write_f32_field(&mut auto, 1, w);
+    write_f32_field(&mut auto, 2, h);
+    let mut out = Vec::new();
+    write_bytes_field(&mut out, 2, &auto);
+    out
+}
+
+fn shape_transform_rotated(x: f32, y: f32, rotation: f32) -> Vec<u8> {
+    let mut translation = Vec::new();
+    write_f32_field(&mut translation, 1, x);
+    write_f32_field(&mut translation, 2, y);
+    let mut out = Vec::new();
+    write_bytes_field(&mut out, 1, &translation);
+    write_f32_field(&mut out, 2, rotation);
+    write_f32_field(&mut out, 3, 1.0);
+    out
+}
+
+fn shape_transform(x: f32, y: f32) -> Vec<u8> {
+    shape_transform_rotated(x, y, 0.0)
+}
+
+fn text_content(obj_uuid: &str, text: &TextBox, clock: &[u8], ordinal: u64) -> Vec<u8> {
+    let w = text.size * 10.0;
+    let h = text.size * 1.5;
+    let text_field = rich_text_raw(&text.text, w, h, text.font.as_deref(), text.size, text.bold);
+    let transform = shape_transform(text.x, text.y);
+    let zindex = notes_zindex(ordinal);
+    let sizing = fixed_width_auto_height(w, h);
 
     let mut inner = Vec::new();
     write_bytes_field(&mut inner, 1, obj_uuid.as_bytes());
-    write_bytes_field(&mut inner, 20, &pos);
-    write_bytes_field(&mut inner, 21, &size);
+    write_varint_field(&mut inner, 2, SCHEMA_VERSION);
+    write_bytes_field(&mut inner, 3, clock);
+    write_bytes_field(&mut inner, 7, &zindex);
+    write_varint_field(&mut inner, 9, 2);
+    write_bytes_field(&mut inner, 20, &transform);
+    write_bytes_field(&mut inner, 21, &sizing);
     write_bytes_field(&mut inner, 32, &text_field);
-    write_bytes_field(&mut inner, 15, &clock);
 
     let mut rec = Vec::new();
     write_bytes_field(&mut rec, 21, &inner);
@@ -247,31 +427,33 @@ fn text_content(
 }
 
 /// Encode a sticky note as a kind-20 content record.
+#[allow(clippy::too_many_arguments)]
 fn sticky_content(
-    ids: &mut IdGen,
     obj_uuid: &str,
     x: f32,
     y: f32,
     w: f32,
     h: f32,
     color: &[f32; 4],
+    clock: &[u8],
+    ordinal: u64,
 ) -> Vec<u8> {
-    let clock = ids.clock_msg();
     let color_m = color_msg(color);
-
-    let mut pos = Vec::new();
-    write_f32_field(&mut pos, 1, x);
-    write_f32_field(&mut pos, 2, y);
-    let mut size = Vec::new();
-    write_f32_field(&mut size, 1, w);
-    write_f32_field(&mut size, 2, h);
+    let transform = shape_transform(x, y);
+    let zindex = notes_zindex(ordinal);
+    let rich_text = rich_text_raw("", w, h, None, 12.0, false);
+    let sizing = fixed_width_auto_height(w, h);
 
     let mut inner = Vec::new();
     write_bytes_field(&mut inner, 1, obj_uuid.as_bytes());
-    write_bytes_field(&mut inner, 20, &pos);
-    write_bytes_field(&mut inner, 21, &size);
+    write_varint_field(&mut inner, 2, SCHEMA_VERSION);
+    write_bytes_field(&mut inner, 3, clock);
+    write_bytes_field(&mut inner, 7, &zindex);
+    write_bytes_field(&mut inner, 20, &transform);
+    write_bytes_field(&mut inner, 21, &sizing);
     write_bytes_field(&mut inner, 30, &color_m);
-    write_bytes_field(&mut inner, 15, &clock);
+    write_bytes_field(&mut inner, 31, &rich_text);
+    write_varint_field(&mut inner, 40, 1);
 
     let mut rec = Vec::new();
     write_bytes_field(&mut rec, 20, &inner);
@@ -279,12 +461,19 @@ fn sticky_content(
 }
 
 /// Emit one wrapper+content pair into the page record stream.
-fn emit_pair(out: &mut Vec<u8>, ids: &mut IdGen, content: Vec<u8>) {
+fn emit_pair(
+    out: &mut Vec<u8>,
+    ids: &mut IdGen,
+    ordinal: &mut u64,
+    content: Vec<u8>,
+    clock: &[u8],
+) {
     // The content record's inner message field 1 holds the object uuid.
     let obj_uuid = extract_uuid(&content).unwrap_or_else(|| ids.uuid());
-    let wrapper = wrapper_rec(ids, &obj_uuid);
+    let wrapper = wrapper_rec(&obj_uuid, clock, *ordinal);
     write_record(out, &wrapper);
     write_record(out, &content);
+    *ordinal += 1;
 }
 
 /// Pull the object uuid (inner field 1) out of an encoded content record.
@@ -300,9 +489,19 @@ fn extract_uuid(rec: &[u8]) -> Option<String> {
     std::str::from_utf8(uuid_raw).ok().map(String::from)
 }
 
+fn remap_attachment<'a>(att_uuid_map: &'a HashMap<String, String>, key: &'a str) -> &'a str {
+    att_uuid_map.get(key).map_or(key, String::as_str)
+}
+
 /// Encode one page's items into a record stream (wrapper + content pairs).
-fn encode_page(ids: &mut IdGen, page: &Page) -> Vec<u8> {
+fn encode_page(
+    ids: &mut IdGen,
+    page: &Page,
+    att_uuid_map: &HashMap<String, String>,
+    att_format_map: &HashMap<String, u64>,
+) -> Vec<u8> {
     let mut out = Vec::new();
+    let mut ordinal = 1u64;
     for item in &page.items {
         match item {
             Item::Stroke(s) => {
@@ -310,39 +509,41 @@ fn encode_page(ids: &mut IdGen, page: &Page) -> Vec<u8> {
                     continue;
                 }
                 let uuid = ids.uuid();
-                let content = stroke_content(ids, &uuid, s);
-                emit_pair(&mut out, ids, content);
+                let clock = ids.note_clock();
+                let content = stroke_content(&uuid, s, &clock, ordinal);
+                emit_pair(&mut out, ids, &mut ordinal, content, &clock);
             }
             Item::Image(img) => {
                 let uuid = ids.uuid();
-                let content =
-                    image_content(ids, &uuid, &img.attachment, img.x, img.y, img.w, img.h);
-                emit_pair(&mut out, ids, content);
+                let clock = ids.note_clock();
+                let att = remap_attachment(att_uuid_map, &img.attachment);
+                let format = att_format_map.get(&img.attachment).copied().unwrap_or(0);
+                let content = image_content(
+                    &uuid, att, img.x, img.y, img.w, img.h, &clock, ordinal, format,
+                );
+                emit_pair(&mut out, ids, &mut ordinal, content, &clock);
             }
             Item::Shape(sh) => {
-                if sh.kind == ShapeKind::Polygon && sh.points.len() >= 3 {
-                    // Closed polygon → stroke.
-                    let mut pts = sh.points.clone();
-                    if let Some(first) = pts.first().copied() {
-                        pts.push(first);
-                    }
-                    let stroke = Stroke {
-                        points: pts,
-                        width: sh.width,
-                        rgba: sh.stroke,
-                        dash: sh.dash,
-                        parented: false,
-                    };
-                    let uuid = ids.uuid();
-                    let content = stroke_content(ids, &uuid, &stroke);
-                    emit_pair(&mut out, ids, content);
-                } else {
-                    let uuid = ids.uuid();
-                    let content = shape_content(
-                        ids, &uuid, sh.kind, sh.x, sh.y, sh.w, sh.h, &sh.fill, &sh.stroke, sh.width,
-                    );
-                    emit_pair(&mut out, ids, content);
-                }
+                let uuid = ids.uuid();
+                let clock = ids.note_clock();
+                let content = shape_content(
+                    &uuid,
+                    sh.kind,
+                    sh.x,
+                    sh.y,
+                    sh.w,
+                    sh.h,
+                    &sh.points,
+                    sh.rotation,
+                    &sh.fill,
+                    &sh.stroke,
+                    sh.width,
+                    sh.dash,
+                    sh.radius,
+                    &clock,
+                    ordinal,
+                );
+                emit_pair(&mut out, ids, &mut ordinal, content, &clock);
             }
             Item::Path(p) => {
                 if p.points.len() < 2 {
@@ -356,8 +557,9 @@ fn encode_page(ids: &mut IdGen, page: &Page) -> Vec<u8> {
                     parented: false,
                 };
                 let uuid = ids.uuid();
-                let content = stroke_content(ids, &uuid, &stroke);
-                emit_pair(&mut out, ids, content);
+                let clock = ids.note_clock();
+                let content = stroke_content(&uuid, &stroke, &clock, ordinal);
+                emit_pair(&mut out, ids, &mut ordinal, content, &clock);
             }
             Item::FillPath(fp) => {
                 for contour in &fp.contours {
@@ -372,8 +574,9 @@ fn encode_page(ids: &mut IdGen, page: &Page) -> Vec<u8> {
                         parented: false,
                     };
                     let uuid = ids.uuid();
-                    let content = stroke_content(ids, &uuid, &stroke);
-                    emit_pair(&mut out, ids, content);
+                    let clock = ids.note_clock();
+                    let content = stroke_content(&uuid, &stroke, &clock, ordinal);
+                    emit_pair(&mut out, ids, &mut ordinal, content, &clock);
                 }
             }
             Item::Connector(c) => {
@@ -385,20 +588,22 @@ fn encode_page(ids: &mut IdGen, page: &Page) -> Vec<u8> {
                     parented: false,
                 };
                 let uuid = ids.uuid();
-                let content = stroke_content(ids, &uuid, &stroke);
-                emit_pair(&mut out, ids, content);
+                let clock = ids.note_clock();
+                let content = stroke_content(&uuid, &stroke, &clock, ordinal);
+                emit_pair(&mut out, ids, &mut ordinal, content, &clock);
             }
             Item::Sticky(st) => {
                 let uuid = ids.uuid();
+                let clock = ids.note_clock();
                 let rgba = [st.rgb[0], st.rgb[1], st.rgb[2], 1.0];
-                let content = sticky_content(ids, &uuid, st.x, st.y, st.w, st.h, &rgba);
-                emit_pair(&mut out, ids, content);
+                let content = sticky_content(&uuid, st.x, st.y, st.w, st.h, &rgba, &clock, ordinal);
+                emit_pair(&mut out, ids, &mut ordinal, content, &clock);
             }
             Item::Text(t) => {
                 let uuid = ids.uuid();
-                let content =
-                    text_content(ids, &uuid, &t.text, t.x, t.y, t.size * 10.0, t.size * 1.5);
-                emit_pair(&mut out, ids, content);
+                let clock = ids.note_clock();
+                let content = text_content(&uuid, t, &clock, ordinal);
+                emit_pair(&mut out, ids, &mut ordinal, content, &clock);
             }
             // Backgrounds and PDF backgrounds are handled via events, not page records.
             Item::Background(_) | Item::PdfBackground(_) => {}
@@ -407,10 +612,102 @@ fn encode_page(ids: &mut IdGen, page: &Page) -> Vec<u8> {
     out
 }
 
-/// Collect attachment keys actually referenced by image/PDF-background items.
-fn used_attachments(pages: &[Page]) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
+#[derive(Clone, Debug)]
+struct PageTemplate {
+    attachment_key: String,
+    pdf_page: Option<u64>,
+    width: f32,
+    height: f32,
+}
+
+fn blank_key(width: f32, height: f32) -> String {
+    format!(
+        "__oblyx_blank_pdf_{:08X}_{:08X}",
+        width.to_bits(),
+        height.to_bits()
+    )
+}
+
+fn pdf_num(v: f32) -> String {
+    let mut s = format!("{v:.2}");
+    while s.contains('.') && s.ends_with('0') {
+        s.pop();
+    }
+    if s.ends_with('.') {
+        s.pop();
+    }
+    if s == "-0" { "0".into() } else { s }
+}
+
+/// Build a small, valid one-page blank PDF. Width and height are PDF points.
+fn blank_pdf(width: f32, height: f32) -> Vec<u8> {
+    let w = pdf_num(if width.is_finite() && width > 1.0 {
+        width
+    } else {
+        595.0
+    });
+    let h = pdf_num(if height.is_finite() && height > 1.0 {
+        height
+    } else {
+        842.0
+    });
+    let bodies = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] /Resources << >> /Contents 4 0 R >>"
+        ),
+        "<< /Length 3 >>\nstream\nq Q\nendstream".to_string(),
+    ];
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = [0usize; 5];
+    for (idx, body) in bodies.iter().enumerate() {
+        let n = idx + 1;
+        offsets[n] = out.len();
+        out.extend_from_slice(format!("{n} 0 obj\n{body}\nendobj\n").as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(b"xref\n0 5\n");
+    out.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in offsets.iter().skip(1) {
+        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+    );
+    out
+}
+
+fn page_template(page: &Page, doc: &Document) -> PageTemplate {
+    let explicit = page.items.iter().find_map(|item| match item {
+        Item::PdfBackground(bg) => Some((bg.attachment.clone(), Some(bg.pdf_page))),
+        _ => None,
+    });
+    let configured = doc
+        .page_cfg()
+        .get(&page.uuid)
+        .map(|cfg| (cfg.attachment.clone(), cfg.pdf_page));
+    let (attachment_key, pdf_page) = explicit
+        .or(configured)
+        .unwrap_or_else(|| (blank_key(page.width, page.height), Some(1)));
+    PageTemplate {
+        attachment_key,
+        pdf_page,
+        width: page.width,
+        height: page.height,
+    }
+}
+
+/// Collect attachment keys actually referenced by images, backgrounds and
+/// page-template events, in first-use order.
+fn used_attachments(pages: &[Page], templates: &[PageTemplate]) -> Vec<String> {
+    let mut seen = HashSet::new();
     let mut out = Vec::new();
+    let mut push = |key: &str| {
+        if seen.insert(key.to_string()) {
+            out.push(key.to_string());
+        }
+    };
     for page in pages {
         for item in &page.items {
             let key = match item {
@@ -418,55 +715,265 @@ fn used_attachments(pages: &[Page]) -> Vec<String> {
                 Item::PdfBackground(bg) => Some(&bg.attachment),
                 _ => None,
             };
-            if let Some(key) = key
-                && !seen.contains(key)
-            {
-                seen.insert(key.clone());
-                out.push(key.clone());
+            if let Some(key) = key {
+                push(key);
             }
         }
     }
-    out
-}
-
-/// Build `index.events.pb`: config records + type-54 page bindings for every
-/// page that has a background attachment.
-fn build_events(pages: &[Page], doc: &Document, ids: &mut IdGen) -> Vec<u8> {
-    let mut out = Vec::new();
-    for page in pages {
-        let Some(cfg) = doc.page_cfg().get(&page.uuid) else {
-            continue;
-        };
-        let cfg_uuid = ids.uuid();
-        let page_prev = decrement_last_byte(&page.uuid);
-
-        // Config event: field 1 = cfg uuid, field 2 = {4: attachment, 5: pdf_page}.
-        let mut sub = Vec::new();
-        write_bytes_field(&mut sub, 4, cfg.attachment.as_bytes());
-        if let Some(n) = cfg.pdf_page {
-            write_varint_field(&mut sub, 5, n);
-        }
-        let mut config_ev = Vec::new();
-        write_bytes_field(&mut config_ev, 1, cfg_uuid.as_bytes());
-        write_bytes_field(&mut config_ev, 2, &sub);
-        write_record(&mut out, &config_ev);
-
-        // Type-54 binding: field 1 = ev uuid, field 54 = {2: page_uuid, 3: {1: cfg_uuid}}.
-        let mut binding_sub = Vec::new();
-        write_bytes_field(&mut binding_sub, 2, page_prev.as_bytes());
-        let mut cfg_ref = Vec::new();
-        write_bytes_field(&mut cfg_ref, 1, cfg_uuid.as_bytes());
-        write_bytes_field(&mut binding_sub, 3, &cfg_ref);
-        let mut binding = Vec::new();
-        write_bytes_field(&mut binding, 1, ids.uuid().as_bytes());
-        write_bytes_field(&mut binding, 54, &binding_sub);
-        write_record(&mut out, &binding);
+    for template in templates {
+        push(&template.attachment_key);
     }
     out
 }
 
-/// Decrement the last two hex digits (one byte) of a UUID string, matching
-/// GoodNotes' `uuid_prev` quirk (`…-5E00 → …-5EFF`).
+struct AttachmentPlan {
+    key: String,
+    uuid: String,
+    size: usize,
+}
+
+fn attachment_format(bytes: &[u8]) -> u64 {
+    if bytes.starts_with(b"\x89PNG\r\n\x1A\n") {
+        0
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        1
+    } else if bytes.starts_with(b"%PDF-") {
+        3
+    } else if bytes.starts_with(b"GIF8") {
+        5
+    } else {
+        0
+    }
+}
+
+fn clock_wrap2(ids: &mut IdGen) -> Vec<u8> {
+    let clock = ids.event_clock();
+    let mut out = Vec::new();
+    write_bytes_field(&mut out, 2, &clock);
+    out
+}
+
+fn clock_wrap12(ids: &mut IdGen) -> Vec<u8> {
+    let clock = ids.event_clock();
+    let mut out = Vec::new();
+    write_varint_field(&mut out, 1, 1);
+    write_bytes_field(&mut out, 2, &clock);
+    out
+}
+
+fn write_time_f64(out: &mut Vec<u8>, field: u32, ms: u64) {
+    write_fixed64_field(out, field, (ms as f64).to_bits());
+}
+
+fn event_record(outer_uuid: &str, field: u32, inner: &[u8]) -> Vec<u8> {
+    let mut rec = Vec::new();
+    write_bytes_field(&mut rec, 1, outer_uuid.as_bytes());
+    write_bytes_field(&mut rec, field, inner);
+    rec
+}
+
+fn document_event(ids: &mut IdGen, doc_uuid: &str, now: u64) -> Vec<u8> {
+    let mut title = Vec::new();
+    write_bytes_field(&mut title, 1, b"Document");
+    write_bytes_field(&mut title, 2, &ids.event_clock());
+
+    let shared_uuid = ids.uuid();
+    let mut shared = Vec::new();
+    write_bytes_field(&mut shared, 1, shared_uuid.as_bytes());
+    write_bytes_field(&mut shared, 2, &ids.event_clock());
+
+    let mut shared2 = Vec::new();
+    write_bytes_field(&mut shared2, 1, shared_uuid.as_bytes());
+    write_bytes_field(&mut shared2, 2, &ids.event_clock());
+
+    let mut pref = Vec::new();
+    write_bytes_field(&mut pref, 1, b"P");
+    write_bytes_field(&mut pref, 2, &ids.event_clock());
+
+    let mut inner = Vec::new();
+    write_bytes_field(&mut inner, 1, doc_uuid.as_bytes());
+    write_bytes_field(&mut inner, 2, &title);
+    write_bytes_field(&mut inner, 3, &shared);
+    write_bytes_field(&mut inner, 6, &pref);
+    write_bytes_field(&mut inner, 7, &shared2);
+    write_bytes_field(&mut inner, 9, b"auto");
+    write_time_f64(&mut inner, 10, now);
+    write_bytes_field(&mut inner, 11, ids.uuid().as_bytes());
+    write_varint_field(&mut inner, 13, DOC_ID);
+    write_varint_field(&mut inner, 14, now.saturating_sub(1));
+    write_bytes_field(&mut inner, 17, b"");
+    write_bytes_field(&mut inner, 18, b"");
+    write_bytes_field(&mut inner, 19, &clock_wrap2(ids));
+    write_varint_field(&mut inner, 20, SCHEMA_VERSION);
+    event_record(doc_uuid, 30, &inner)
+}
+
+fn attachment_event(
+    ids: &mut IdGen,
+    doc_uuid: &str,
+    attachment: &AttachmentPlan,
+    now: u64,
+) -> Vec<u8> {
+    let mut stable = Vec::new();
+    write_varint_field(&mut stable, 1, 1);
+    write_varint_field(&mut stable, 2, 1);
+
+    let mut inner = Vec::new();
+    write_bytes_field(&mut inner, 1, attachment.uuid.as_bytes());
+    write_bytes_field(&mut inner, 2, attachment.uuid.as_bytes());
+    write_varint_field(&mut inner, 5, attachment.size as u64);
+    write_bytes_field(&mut inner, 6, doc_uuid.as_bytes());
+    write_time_f64(&mut inner, 10, now);
+    write_bytes_field(&mut inner, 11, ids.uuid().as_bytes());
+    write_bytes_field(&mut inner, 12, &stable);
+    write_varint_field(&mut inner, 14, DOC_ID);
+    write_varint_field(&mut inner, 15, now.saturating_sub(1));
+    write_varint_field(&mut inner, 16, SCHEMA_VERSION);
+    event_record(&attachment.uuid, 6, &inner)
+}
+
+fn template_event(
+    ids: &mut IdGen,
+    doc_uuid: &str,
+    cfg_uuid: &str,
+    attachment_uuid: &str,
+    template: &PageTemplate,
+    now: u64,
+) -> Vec<u8> {
+    let mut dims = Vec::new();
+    write_f32_field(&mut dims, 1, template.width);
+    write_f32_field(&mut dims, 2, template.height);
+
+    let mut inner = Vec::new();
+    write_bytes_field(&mut inner, 1, doc_uuid.as_bytes());
+    write_bytes_field(&mut inner, 2, cfg_uuid.as_bytes());
+    write_bytes_field(&mut inner, 4, attachment_uuid.as_bytes());
+    if let Some(pdf_page) = template.pdf_page {
+        write_varint_field(&mut inner, 5, pdf_page);
+    }
+    write_varint_field(&mut inner, 6, 1);
+    write_bytes_field(&mut inner, 8, &dims);
+    write_bytes_field(&mut inner, 9, ids.uuid().as_bytes());
+    write_time_f64(&mut inner, 10, now);
+    write_bytes_field(&mut inner, 11, ids.uuid().as_bytes());
+    write_bytes_field(&mut inner, 12, &clock_wrap2(ids));
+    write_bytes_field(&mut inner, 13, &clock_wrap12(ids));
+    write_varint_field(&mut inner, 15, DOC_ID);
+    write_varint_field(&mut inner, 16, now.saturating_sub(1));
+    write_bytes_field(&mut inner, 17, &clock_wrap12(ids));
+    write_bytes_field(&mut inner, 19, &clock_wrap2(ids));
+    write_varint_field(&mut inner, 21, SCHEMA_VERSION);
+    event_record(cfg_uuid, 2, &inner)
+}
+
+fn page_binding_event(
+    ids: &mut IdGen,
+    doc_uuid: &str,
+    page_prev: &str,
+    cfg_uuid: &str,
+    page_index: usize,
+    now: u64,
+) -> Vec<u8> {
+    let mut cfg_ref = Vec::new();
+    write_bytes_field(&mut cfg_ref, 1, cfg_uuid.as_bytes());
+    write_bytes_field(&mut cfg_ref, 2, &ids.event_clock());
+
+    let mut ordering = Vec::new();
+    write_bytes_field(
+        &mut ordering,
+        1,
+        format!("4Ka{:04}", page_index + 1).as_bytes(),
+    );
+    write_bytes_field(&mut ordering, 2, &ids.event_clock());
+
+    let mut inner = Vec::new();
+    write_bytes_field(&mut inner, 1, doc_uuid.as_bytes());
+    write_bytes_field(&mut inner, 2, page_prev.as_bytes());
+    write_bytes_field(&mut inner, 3, &cfg_ref);
+    write_bytes_field(&mut inner, 4, &ordering);
+    write_time_f64(&mut inner, 10, now);
+    write_bytes_field(&mut inner, 11, ids.uuid().as_bytes());
+    write_varint_field(&mut inner, 13, DOC_ID);
+    write_varint_field(&mut inner, 14, now.saturating_sub(1));
+    write_varint_field(&mut inner, 15, SCHEMA_VERSION);
+    event_record(page_prev, 54, &inner)
+}
+
+fn notes_update_event(ids: &mut IdGen, doc_uuid: &str, page_uuid: &str, now: u64) -> Vec<u8> {
+    let mut inner = Vec::new();
+    write_bytes_field(&mut inner, 1, page_uuid.as_bytes());
+    write_time_f64(&mut inner, 10, now);
+    write_bytes_field(&mut inner, 11, ids.uuid().as_bytes());
+    write_varint_field(&mut inner, 13, DOC_ID);
+    write_varint_field(&mut inner, 14, now.saturating_sub(1));
+    write_varint_field(&mut inner, 15, SCHEMA_VERSION);
+    write_bytes_field(&mut inner, 16, doc_uuid.as_bytes());
+    event_record(page_uuid, 102, &inner)
+}
+
+type TemplateKey = (String, Option<u64>, u32, u32);
+
+fn template_key(template: &PageTemplate, att_uuid: &str) -> TemplateKey {
+    (
+        att_uuid.to_string(),
+        template.pdf_page,
+        template.width.to_bits(),
+        template.height.to_bits(),
+    )
+}
+
+/// Build the complete schema-24 event lifecycle: document creation,
+/// attachment creation, template configuration, page binding, and notes-item
+/// update records.
+fn build_events(
+    templates: &[PageTemplate],
+    page_uuids: &[String],
+    att_uuid_map: &HashMap<String, String>,
+    attachments: &[AttachmentPlan],
+    ids: &mut IdGen,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let doc_uuid = ids.uuid();
+    let mut now = EVENT_TIME_MS;
+
+    let rec = document_event(ids, &doc_uuid, now);
+    write_record(&mut out, &rec);
+    now += 1;
+
+    for attachment in attachments {
+        let rec = attachment_event(ids, &doc_uuid, attachment, now);
+        write_record(&mut out, &rec);
+        now += 1;
+    }
+
+    let mut configs: HashMap<TemplateKey, String> = HashMap::new();
+    for ((template, page_uuid), page_index) in templates.iter().zip(page_uuids).zip(0usize..) {
+        let att_uuid = att_uuid_map
+            .get(&template.attachment_key)
+            .expect("template attachment uuid")
+            .clone();
+        let key = template_key(template, &att_uuid);
+        let cfg_uuid = configs.entry(key).or_insert_with(|| {
+            let cfg_uuid = ids.uuid();
+            let rec = template_event(ids, &doc_uuid, &cfg_uuid, &att_uuid, template, now);
+            write_record(&mut out, &rec);
+            now += 1;
+            cfg_uuid
+        });
+        let page_prev = decrement_last_byte(page_uuid);
+        let rec = page_binding_event(ids, &doc_uuid, &page_prev, cfg_uuid, page_index, now);
+        write_record(&mut out, &rec);
+        now += 1;
+        let rec = notes_update_event(ids, &doc_uuid, page_uuid, now);
+        write_record(&mut out, &rec);
+        now += 1;
+    }
+    out
+}
+
+/// Decrement the final byte of a UUID string, matching GoodNotes' `uuid_prev`
+/// quirk (`…-5E00 → …-5EFF`). Writer-minted page UUIDs end in `01`, so normal
+/// output never wraps.
 fn decrement_last_byte(uuid: &str) -> String {
     let (head, last) = match uuid.rsplit_once('-') {
         Some(v) => v,
@@ -486,16 +993,69 @@ fn decrement_last_byte(uuid: &str) -> String {
 pub fn write_goodnotes(pages: &[Page], doc: &Document, mut w: impl Write) -> Result<()> {
     let mut ids = IdGen::new();
 
+    // Resolve final page and attachment UUIDs before any record is encoded so
+    // every index, event, member name and item reference uses the same value.
     let page_uuids: Vec<String> = pages.iter().map(|_| ids.uuid()).collect();
+    let templates: Vec<PageTemplate> = pages.iter().map(|p| page_template(p, doc)).collect();
+
+    let mut synthetic_attachments: HashMap<String, Vec<u8>> = HashMap::new();
+    for template in &templates {
+        if template.attachment_key.starts_with("__oblyx_blank_pdf_") {
+            synthetic_attachments
+                .entry(template.attachment_key.clone())
+                .or_insert_with(|| {
+                    blank_pdf(
+                        template.width / GN_DPI_SCALE,
+                        template.height / GN_DPI_SCALE,
+                    )
+                });
+        }
+    }
+
+    let att_keys = used_attachments(pages, &templates);
+    for key in &att_keys {
+        if !synthetic_attachments.contains_key(key) && !doc.attachments.contains_key(key) {
+            bail!("attachment {key} is referenced but missing from the document");
+        }
+    }
+    let att_uuid_map: HashMap<String, String> = att_keys
+        .iter()
+        .map(|key| (key.clone(), ids.uuid()))
+        .collect();
+    let att_format_map: HashMap<String, u64> = att_keys
+        .iter()
+        .map(|key| {
+            let bytes: &[u8] = if let Some(data) = synthetic_attachments.get(key) {
+                data
+            } else {
+                doc.attachments[key].as_ref()
+            };
+            (key.clone(), attachment_format(bytes))
+        })
+        .collect();
+    let attachments: Vec<AttachmentPlan> = att_keys
+        .iter()
+        .map(|key| {
+            let size = synthetic_attachments
+                .get(key)
+                .map_or_else(|| doc.attachments[key].len(), Vec::len);
+            AttachmentPlan {
+                key: key.clone(),
+                uuid: att_uuid_map[key].clone(),
+                size,
+            }
+        })
+        .collect();
+
     // Encode pages in parallel; each gets an actor-namespaced id generator so
-    // uuids stay globally unique without a shared counter.
+    // item uuids stay globally unique without a shared counter.
     let page_blobs: Vec<Vec<u8>> = crate::par::mapi(pages, |i, p| {
         let mut pids = IdGen::for_page(i);
-        encode_page(&mut pids, p)
+        encode_page(&mut pids, p, &att_uuid_map, &att_format_map)
     });
 
     let mut schema = Vec::new();
-    write_varint_field(&mut schema, 1, 35);
+    write_varint_field(&mut schema, 1, SCHEMA_VERSION);
 
     let mut index_notes = Vec::new();
     for uuid in &page_uuids {
@@ -505,85 +1065,71 @@ pub fn write_goodnotes(pages: &[Page], doc: &Document, mut w: impl Write) -> Res
         write_record(&mut index_notes, &rec);
     }
 
-    let att_keys = used_attachments(pages);
     let mut index_atts = Vec::new();
-    let mut att_uuids: Vec<String> = Vec::new();
-    let mut att_file_map: Vec<(String, String)> = Vec::new(); // (key, uuid_filename)
-    for key in &att_keys {
-        let att_uuid = ids.uuid();
+    for attachment in &attachments {
         let mut rec = Vec::new();
-        write_bytes_field(&mut rec, 1, att_uuid.as_bytes());
-        write_bytes_field(&mut rec, 2, format!("attachments/{att_uuid}").as_bytes());
+        write_bytes_field(&mut rec, 1, attachment.uuid.as_bytes());
+        write_bytes_field(
+            &mut rec,
+            2,
+            format!("attachments/{}", attachment.uuid).as_bytes(),
+        );
         write_record(&mut index_atts, &rec);
-        att_uuids.push(att_uuid.clone());
-        att_file_map.push((key.clone(), att_uuid));
     }
 
-    let events = build_events(pages, doc, &mut ids);
+    let events = build_events(
+        &templates,
+        &page_uuids,
+        &att_uuid_map,
+        &attachments,
+        &mut ids,
+    );
 
-    let mut index_search = Vec::new();
-    let mut search_blobs: Vec<(String, Vec<u8>)> = Vec::new();
-    for uuid in &page_uuids {
-        let search_uuid = ids.uuid();
-        let mut rec = Vec::new();
-        write_bytes_field(&mut rec, 1, uuid.as_bytes());
-        write_bytes_field(&mut rec, 2, format!("search/{search_uuid}").as_bytes());
-        write_record(&mut index_search, &rec);
-        let mut stub = Vec::new();
-        write_varint_field(&mut stub, 2, 1);
-        write_bytes_field(&mut stub, 3, b"");
-        let mut framed = Vec::new();
-        write_record(&mut framed, &stub);
-        search_blobs.push((search_uuid, framed));
-    }
-
-    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let deflated =
+        SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
 
-    zip.start_file("schema.pb", opts)?;
-    zip.write_all(&schema)?;
+    // Member order and compression mirror iOS-produced schema-24 archives:
+    // notes, attachments, indexes, schema, thumbnail; binary payloads stored.
+    for (uuid, blob) in page_uuids.iter().zip(&page_blobs) {
+        zip.start_file(format!("notes/{uuid}"), deflated)?;
+        zip.write_all(blob)?;
+    }
 
-    zip.start_file("document.info.pb", opts)?;
+    for attachment in &attachments {
+        let bytes: &[u8] = match synthetic_attachments.get(&attachment.key) {
+            Some(v) => v,
+            None => &doc.attachments[&attachment.key],
+        };
+        zip.start_file(format!("attachments/{}", attachment.uuid), stored)?;
+        zip.write_all(bytes)?;
+    }
 
-    zip.start_file("index.notes.pb", opts)?;
-    zip.write_all(&index_notes)?;
-
-    zip.start_file("index.attachments.pb", opts)?;
-    zip.write_all(&index_atts)?;
-
-    zip.start_file("index.events.pb", opts)?;
+    zip.start_file("index.events.pb", deflated)?;
     zip.write_all(&events)?;
 
-    zip.start_file("index.search.pb", opts)?;
-    zip.write_all(&index_search)?;
+    zip.start_file("index.notes.pb", deflated)?;
+    zip.write_all(&index_notes)?;
 
-    for (uuid, blob) in &search_blobs {
-        zip.start_file(format!("search/{uuid}"), opts)?;
-        zip.write_all(blob)?;
-    }
+    zip.start_file("index.attachments.pb", deflated)?;
+    zip.write_all(&index_atts)?;
 
-    for (uuid, blob) in page_uuids.iter().zip(&page_blobs) {
-        zip.start_file(format!("notes/{uuid}"), opts)?;
-        zip.write_all(blob)?;
-    }
+    zip.start_file("index.search.pb", deflated)?;
+    zip.write_all(b"")?;
 
-    // Attachments are images/PDFs — already compressed, so deflate only burns
-    // time on big notebooks. Entries below 64 KiB still deflate (cheap).
-    let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    for (key, att_uuid) in &att_file_map {
-        if let Some(bytes) = doc.attachments.get(key) {
-            let o = if bytes.len() >= 64 * 1024 {
-                stored
-            } else {
-                opts
-            };
-            zip.start_file(format!("attachments/{att_uuid}"), o)?;
-            zip.write_all(bytes)?;
+    zip.start_file("schema.pb", deflated)?;
+    zip.write_all(&schema)?;
+
+    let thumbnail = match pages.first() {
+        Some(page) => {
+            let scale = THUMBNAIL_WIDTH / page.width.max(1.0);
+            crate::render::png::page_to_jpeg(page, doc, scale, 85).unwrap_or_else(|_| tiny_jpg())
         }
-    }
-
-    zip.start_file("thumbnail.jpg", opts)?;
-    zip.write_all(&tiny_jpg())?;
+        None => tiny_jpg(),
+    };
+    zip.start_file("thumbnail.jpg", stored)?;
+    zip.write_all(&thumbnail)?;
 
     let cursor = zip.finish().context("finish goodnotes zip")?;
     w.write_all(&cursor.into_inner())?;
@@ -597,9 +1143,8 @@ pub fn write_goodnotes_to_vec(pages: &[Page], doc: &Document) -> Result<Vec<u8>>
     Ok(out)
 }
 
-/// A minimal 1×1 white JPEG used as a placeholder thumbnail.
+/// A minimal 1×1 white JPEG used as a fallback thumbnail.
 fn tiny_jpg() -> Vec<u8> {
-    // Minimal valid JPEG (1x1 white pixel).
     vec![
         0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, //
         0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x43, //
@@ -638,8 +1183,15 @@ mod tests {
         assert_eq!(decrement_last_byte("AAAA-0000"), "AAAA-00FF");
         assert_eq!(decrement_last_byte("AAAA-5E00"), "AAAA-5EFF");
         assert_eq!(decrement_last_byte("AAAA-01"), "AAAA-00");
-        // Single-char last segment: unchanged (matches uuid_prev returning None).
         assert_eq!(decrement_last_byte("AAAA-0"), "AAAA-0");
+    }
+
+    #[test]
+    fn blank_pdf_is_parseable() {
+        let bytes = blank_pdf(595.0, 842.0);
+        assert!(bytes.starts_with(b"%PDF-"));
+        let pdf = lopdf::Document::load_mem(&bytes).unwrap();
+        assert_eq!(pdf.get_pages().len(), 1);
     }
 
     #[test]
