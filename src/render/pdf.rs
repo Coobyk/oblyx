@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
-use std::io::Cursor;
+use std::io::{Cursor, Write as _};
 
 use crate::doc::{Document, Item, Page, PdfBgEl, ShapeEl, ShapeKind};
 use crate::pdfinput;
@@ -66,18 +66,31 @@ fn encode_jpeg_rgb(w: u32, h: u32, rgb: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn prepare_image(bytes: &[u8]) -> Option<(u32, u32, bool, Vec<u8>)> {
-    if bytes.len() > 3 && bytes[..3] == [0xff, 0xd8, 0xff] {
+struct PdfImage {
+    w: u32,
+    h: u32,
+    gray: bool,
+    data: Vec<u8>,
+    // Transparent rasters (e.g. a clipped tape overlay) need a separate
+    // PDF soft mask so they don't cover the worksheet with a white box.
+    mask: Option<Vec<u8>>,
+}
+
+fn flate(data: &[u8]) -> Option<Vec<u8>> {
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(data).ok()?;
+    encoder.finish().ok()
+}
+
+fn prepare_image(bytes: &[u8]) -> Option<PdfImage> {
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
         let mut dec = jpeg_decoder::Decoder::new(Cursor::new(bytes));
         dec.read_info().ok()?;
         let info = dec.info()?;
-        let (w, h) = (info.width, info.height);
-        match info.pixel_format {
-            jpeg_decoder::PixelFormat::L8 => Some((w as u32, h as u32, true, bytes.to_vec())),
-            jpeg_decoder::PixelFormat::RGB24 => Some((w as u32, h as u32, false, bytes.to_vec())),
+        let (w, h) = (u32::from(info.width), u32::from(info.height));
+        let data = match info.pixel_format {
+            jpeg_decoder::PixelFormat::L8 | jpeg_decoder::PixelFormat::RGB24 => bytes.to_vec(),
             _ => {
-                drop(dec);
-                let mut dec = jpeg_decoder::Decoder::new(Cursor::new(bytes));
                 let raw = dec.decode().ok()?;
                 let mut rgb = Vec::with_capacity((w * h * 3) as usize);
                 for px in raw.as_chunks::<4>().0 {
@@ -86,25 +99,39 @@ fn prepare_image(bytes: &[u8]) -> Option<(u32, u32, bool, Vec<u8>)> {
                     rgb.push((px[1] as u32 * k / 255) as u8);
                     rgb.push((px[2] as u32 * k / 255) as u8);
                 }
-                let data = encode_jpeg_rgb(w as u32, h as u32, &rgb)?;
-                Some((w as u32, h as u32, false, data))
+                encode_jpeg_rgb(w, h, &rgb)?
             }
-        }
-    } else if let Some((w, h, rgba)) = decode_rgba_image(bytes) {
-        // PNG/WebP/other rasters: composite over white, re-encode as JPEG.
-        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-        for px in rgba.as_chunks::<4>().0 {
-            let a = px[3] as u32;
-            let inv = 255 - a;
-            rgb.push(((px[0] as u32 * a + 255 * inv) / 255) as u8);
-            rgb.push(((px[1] as u32 * a + 255 * inv) / 255) as u8);
-            rgb.push(((px[2] as u32 * a + 255 * inv) / 255) as u8);
-        }
-        let data = encode_jpeg_rgb(w, h, &rgb)?;
-        Some((w, h, false, data))
-    } else {
-        None
+        };
+        return Some(PdfImage {
+            w,
+            h,
+            gray: info.pixel_format == jpeg_decoder::PixelFormat::L8,
+            data,
+            mask: None,
+        });
     }
+    let (w, h, rgba) = decode_rgba_image(bytes)?;
+    let transparent = rgba.as_chunks::<4>().0.iter().any(|px| px[3] != 255);
+    let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
+    let mut alpha = Vec::with_capacity(if transparent { rgba.len() / 4 } else { 0 });
+    for px in rgba.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&px[..3]);
+        if transparent {
+            alpha.push(px[3]);
+        }
+    }
+    let (data, mask) = if transparent {
+        (flate(&rgb)?, Some(flate(&alpha)?))
+    } else {
+        (encode_jpeg_rgb(w, h, &rgb)?, None)
+    };
+    Some(PdfImage {
+        w,
+        h,
+        gray: false,
+        data,
+        mask,
+    })
 }
 
 struct Ctx {
@@ -576,20 +603,15 @@ pub fn document_to_pdf_with(
     });
 
     let mut img_obj: HashMap<String, Option<usize>> = HashMap::new();
-    let mut img_blobs: Vec<(usize, u32, u32, bool, Vec<u8>)> = Vec::new();
+    let mut img_blobs = Vec::new();
     let mut next_obj = 5usize;
     for (att, prepared) in img_order.iter().zip(prepared_images) {
         match prepared {
-            Some((w, h, gray, data)) => {
-                crate::vlog!(
-                    1,
-                    "asset {att}: pdf image {w}x{h} {}, {} bytes",
-                    if gray { "gray" } else { "rgb" },
-                    data.len()
-                );
+            Some(image) => {
                 img_obj.insert(att.to_string(), Some(next_obj));
-                img_blobs.push((next_obj, w, h, gray, data));
-                next_obj += 1;
+                let mask_obj = image.mask.as_ref().map(|_| next_obj + 1);
+                img_blobs.push((next_obj, image, mask_obj));
+                next_obj += if mask_obj.is_some() { 2 } else { 1 };
             }
             None => {
                 crate::vlog!(1, "asset {att}: image decode failed, embedding skipped");
@@ -649,11 +671,29 @@ pub fn document_to_pdf_with(
     res.push_str(" >> >>");
     objs[4] = Obj::Text(res);
 
-    for (obj, w, h, gray, data) in img_blobs {
+    for (obj, image, mask_obj) in img_blobs {
+        let PdfImage {
+            w,
+            h,
+            gray,
+            data,
+            mask,
+        } = image;
         let cs = if gray { "DeviceGray" } else { "DeviceRGB" };
+        let (filter, smask) = if let Some((mask_id, alpha)) = mask_obj.zip(mask) {
+            let dict = format!(
+                "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray \
+                 /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>",
+                alpha.len()
+            );
+            objs[mask_id] = Obj::Stream(dict, alpha);
+            ("FlateDecode", format!(" /SMask {mask_id} 0 R"))
+        } else {
+            ("DCTDecode", String::new())
+        };
         let dict = format!(
             "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /{cs} \
-             /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>",
+             /BitsPerComponent 8 /Filter /{filter}{smask} /Length {} >>",
             data.len()
         );
         objs[obj] = Obj::Stream(dict, data);

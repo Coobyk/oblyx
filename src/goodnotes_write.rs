@@ -1012,9 +1012,24 @@ pub fn write_goodnotes(pages: &[Page], doc: &Document, mut w: impl Write) -> Res
         }
     }
 
+    let inline_attachments: HashMap<&str, &[u8]> = pages
+        .iter()
+        .flat_map(|p| &p.items)
+        .filter_map(|item| match item {
+            Item::Image(im) => Some((im.attachment.as_str(), im.bytes.as_ref()?.as_slice())),
+            _ => None,
+        })
+        .collect();
+    let attachment_bytes = |key: &str| -> Option<&[u8]> {
+        synthetic_attachments
+            .get(key)
+            .map(Vec::as_slice)
+            .or_else(|| inline_attachments.get(key).copied())
+            .or_else(|| doc.attachments.get(key).map(|b| b.as_slice()))
+    };
     let att_keys = used_attachments(pages, &templates);
     for key in &att_keys {
-        if !synthetic_attachments.contains_key(key) && !doc.attachments.contains_key(key) {
+        if attachment_bytes(key).is_none() {
             bail!("attachment {key} is referenced but missing from the document");
         }
     }
@@ -1025,20 +1040,16 @@ pub fn write_goodnotes(pages: &[Page], doc: &Document, mut w: impl Write) -> Res
     let att_format_map: HashMap<String, u64> = att_keys
         .iter()
         .map(|key| {
-            let bytes: &[u8] = if let Some(data) = synthetic_attachments.get(key) {
-                data
-            } else {
-                doc.attachments[key].as_ref()
-            };
-            (key.clone(), attachment_format(bytes))
+            (
+                key.clone(),
+                attachment_format(attachment_bytes(key).unwrap()),
+            )
         })
         .collect();
     let attachments: Vec<AttachmentPlan> = att_keys
         .iter()
         .map(|key| {
-            let size = synthetic_attachments
-                .get(key)
-                .map_or_else(|| doc.attachments[key].len(), Vec::len);
+            let size = attachment_bytes(key).unwrap().len();
             AttachmentPlan {
                 key: key.clone(),
                 uuid: att_uuid_map[key].clone(),
@@ -1098,10 +1109,7 @@ pub fn write_goodnotes(pages: &[Page], doc: &Document, mut w: impl Write) -> Res
     }
 
     for attachment in &attachments {
-        let bytes: &[u8] = match synthetic_attachments.get(&attachment.key) {
-            Some(v) => v,
-            None => &doc.attachments[&attachment.key],
-        };
+        let bytes = attachment_bytes(&attachment.key).unwrap();
         zip.start_file(format!("attachments/{}", attachment.uuid), stored)?;
         zip.write_all(bytes)?;
     }

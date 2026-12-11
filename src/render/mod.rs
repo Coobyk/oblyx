@@ -1,6 +1,7 @@
 pub mod pdf;
 pub mod png;
 pub mod svg;
+pub(crate) mod tape;
 pub mod text;
 
 pub fn image_mime(bytes: &[u8]) -> Option<&'static str> {

@@ -1669,7 +1669,9 @@ fn build_note_bundle(
                 Item::Image(im) => {
                     if let (Some(&hash), Some(bytes)) = (
                         hashes.get(&im.attachment),
-                        doc.attachments.get(&im.attachment),
+                        im.bytes
+                            .as_ref()
+                            .or_else(|| doc.attachments.get(&im.attachment)),
                     ) {
                         // Register the asset (pt=2) once per unique hash —
                         // native exports do this for every attachment.
@@ -2029,7 +2031,13 @@ fn referenced_attachments(pages: &[Page], doc: &Document) -> Vec<(String, Arc<Ve
             if let Item::Image(im) = item
                 && !im.attachment.is_empty()
             {
-                push(&im.attachment, doc, &mut seen, &mut out);
+                if let Some(bytes) = &im.bytes {
+                    if seen.insert(im.attachment.clone()) {
+                        out.push((im.attachment.clone(), Arc::clone(bytes)));
+                    }
+                } else {
+                    push(&im.attachment, doc, &mut seen, &mut out);
+                }
             }
         }
     }

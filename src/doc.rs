@@ -166,8 +166,8 @@ pub struct ImageEl {
     pub w: f32,
     pub h: f32,
     pub from_frame: bool,
-    /// Inline image data (rasterized PDF page) when the bytes are not part of
-    /// the shared document attachment map.
+    /// Inline image data (e.g. a clipped tape overlay) when the bytes are not
+    /// part of the shared document attachment map.
     pub bytes: Option<Arc<Vec<u8>>>,
 }
 
@@ -718,10 +718,18 @@ impl Document {
                     &mut items,
                     include_deleted,
                     Some(&parsed[i]),
+                    &self.attachments,
                 )?;
                 i += 2;
             } else {
-                decode_content(&keys, recs[i], &mut items, include_deleted, None)?;
+                decode_content(
+                    &keys,
+                    recs[i],
+                    &mut items,
+                    include_deleted,
+                    None,
+                    &self.attachments,
+                )?;
                 i += 1;
             }
         }
@@ -1046,9 +1054,10 @@ fn decode_content(
     items: &mut Vec<Item>,
     include_deleted: bool,
     wrapper: Option<&[Field<'_>]>,
+    attachments: &HashMap<String, Arc<Vec<u8>>>,
 ) -> Result<()> {
     if keys == [7] {
-        decode_stroke(rec, items);
+        decode_stroke(rec, items, attachments);
         return Ok(());
     }
     if keys.len() == 1 {
@@ -1083,7 +1092,7 @@ fn rgba_opt(fs: &[Field<'_>]) -> Option<[f32; 4]> {
     present.then(|| decode_rgba(fs)).flatten()
 }
 
-fn decode_stroke(rec: &[u8], items: &mut Vec<Item>) {
+fn decode_stroke(rec: &[u8], items: &mut Vec<Item>, attachments: &HashMap<String, Arc<Vec<u8>>>) {
     let Ok(fs) = parse(rec) else {
         return;
     };
@@ -1136,6 +1145,32 @@ fn decode_stroke(rec: &[u8], items: &mut Vec<Item>) {
         }
         return;
     };
+    if let Some(texture) = bytes_of(&stroke, 20)
+        .and_then(|f| parse(f).ok())
+        .and_then(|f| bytes_of(&f, 2))
+        .and_then(|f| parse(f).ok())
+        && let Some(origin) = bytes_of(&texture, 3).and_then(point_of)
+        && let Some(half_width) = num_as_u32(&texture, 4).map(f32_bits)
+        && let Ok(Some(path)) = tpl::texture_outline(&decomp)
+    {
+        let asset = bytes_of(&texture, 1)
+            .and_then(as_uuid)
+            .and_then(|key| attachments.get(key));
+        if let Some(obj_id) = bytes_of(&stroke, 1).and_then(as_uuid)
+            && let Some(image) = crate::render::tape::rasterize(
+                path,
+                asset.map(|b| b.as_slice()),
+                origin,
+                half_width,
+                rgba,
+                [dx, dy],
+                format!("__oblyx_tape_{obj_id}"),
+            )
+        {
+            items.push(Item::Image(image));
+            return;
+        }
+    }
     if let Ok(Some((contours, colored))) = tpl::vector_fill_geometry(&decomp) {
         let shift = |pts: &[[f32; 2]]| -> Vec<[f32; 2]> {
             let mut out = pts.to_vec();

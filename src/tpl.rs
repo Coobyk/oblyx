@@ -459,6 +459,70 @@ fn pair_runs(runs: Vec<Vec<[f32; 2]>>) -> Vec<Vec<[f32; 2]>> {
     out
 }
 
+/// Decode the closed outline of a textured Goodnotes stroke. Unlike the
+/// stroke-control cache (array 9), arrays 5/6/8 contain the outline geometry.
+/// Array 4 gives the command count per loop, array 5 the commands, and the
+/// move and cubic records each have their own coordinate stream.
+pub(crate) fn texture_outline(img: &[u8]) -> Result<Option<tiny_skia::Path>> {
+    let (fmt, values) = decode_tpl(img)?;
+    if fmt != VECTOR_FORMAT {
+        return Ok(None);
+    }
+    let mut commands = values[5].as_slice().iter();
+    let mut moves = values[6].as_slice().iter();
+    let mut lines = values[7].as_slice().iter();
+    let mut curves = values[8].as_slice().iter();
+    fn coord(stream: &mut std::slice::Iter<'_, Tv>) -> Option<f32> {
+        let n = f32::from_bits(stream.next()?.as_u32());
+        n.is_finite().then_some(n)
+    }
+    fn point(stream: &mut std::slice::Iter<'_, Tv>) -> Option<[f32; 2]> {
+        Some([coord(stream)?, coord(stream)?])
+    }
+    let mut build = || {
+        let mut path = tiny_skia::PathBuilder::new();
+        for len in values[4].as_slice() {
+            let mut open = false;
+            for _ in 0..len.as_u32() {
+                match commands.next()?.as_u32() {
+                    0 if !open => {
+                        let [x, y] = point(&mut moves)?;
+                        path.move_to(x, y);
+                        open = true;
+                    }
+                    1 if open => {
+                        let [x, y] = point(&mut lines)?;
+                        path.line_to(x, y);
+                    }
+                    2 if open => {
+                        let [x1, y1] = point(&mut curves)?;
+                        let [x2, y2] = point(&mut curves)?;
+                        let [x, y] = point(&mut curves)?;
+                        path.cubic_to(x1, y1, x2, y2, x, y);
+                    }
+                    // Boundary metadata has no coordinate payload and may
+                    // appear repeatedly within the same closed outline.
+                    6 if open => {}
+                    _ => return None,
+                }
+            }
+            if !open {
+                return None;
+            }
+            path.close();
+        }
+        if commands.next().is_some()
+            || moves.next().is_some()
+            || lines.next().is_some()
+            || curves.next().is_some()
+        {
+            return None;
+        }
+        path.finish()
+    };
+    Ok(build())
+}
+
 /// Contour list plus a closed-path flag.
 type Contours = (Vec<Vec<[f32; 2]>>, bool);
 
