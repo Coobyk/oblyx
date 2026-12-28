@@ -1491,7 +1491,10 @@ fn parse_shape(b: &Buf, tp: usize, fields: &[u16]) -> Result<Option<NtbShape>> {
     };
 
     let color = read_color(b, tp, field(SHAPE_F9_COLOR));
-    let fill = read_color(b, tp, field(SHAPE_F11_FILL));
+    // Shape fills can have arbitrary opacity, including Goodnotes' 10%.
+    let fill = (field(SHAPE_F11_FILL) != 0)
+        .then(|| b.u32(tp + field(SHAPE_F11_FILL)).ok())
+        .flatten();
     let border_width = read_f32_field(b, tp, field(SHAPE_F10_BORDER)).unwrap_or(1.0);
 
     Ok(Some(NtbShape {
@@ -2236,6 +2239,15 @@ pub fn to_pages(doc: &NtbDocument, page_h: f32) -> Vec<Page> {
                     } else {
                         vec![[s.anchor_x, s.anchor_y], [s.anchor_x, s.anchor_y]]
                     };
+                    // Explicit line paths must bypass pen smoothing and gap splitting.
+                    if points.len() > 2 && points.len() == s.point_count && s.tool != Some(2) {
+                        return Item::Path(crate::doc::PathEl {
+                            points,
+                            width: w,
+                            rgba: s.color.map(rgba_from_u32).unwrap_or(BLACK),
+                            head: None,
+                        });
+                    }
                     Item::Stroke(Stroke {
                         points,
                         width: w,

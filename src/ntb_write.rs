@@ -1556,6 +1556,22 @@ fn build_note_bundle(
                     // shape ops instead of stroke outlines. Rects become
                     // polygons (native NormalShape only defines ellipses).
                     let geom = match sh.kind {
+                        // Goodnotes rotates about the centre. Bake this into
+                        // the vertices for tilted ovals so the origin stays fixed.
+                        ShapeKind::Ellipse if sh.rotation != 0.0 && sh.w != sh.h => {
+                            let (sin, cos) = sh.rotation.sin_cos();
+                            let pts = (0..96)
+                                .map(|i| {
+                                    let (v, u) =
+                                        (std::f32::consts::TAU * i as f32 / 96.0).sin_cos();
+                                    [
+                                        sh.x + cos * sh.w * u - sin * sh.h * v,
+                                        sh.y + sin * sh.w * u + cos * sh.h * v,
+                                    ]
+                                })
+                                .collect();
+                            Some(ShapeGeom::Polygon(pts))
+                        }
                         ShapeKind::Ellipse => Some(ShapeGeom::Ellipse {
                             x: sh.x - sh.w.abs(),
                             y: sh.y - sh.h.abs(),
@@ -1573,6 +1589,10 @@ fn build_note_bundle(
                     };
                     if let Some(mut geom) = geom {
                         if let ShapeGeom::Polygon(pts) = &mut geom {
+                            // Include the closing edge explicitly in the NTB.
+                            if pts.first() != pts.last() {
+                                pts.push(pts[0]);
+                            }
                             for p in pts.iter_mut() {
                                 *p = xf.apply(*p);
                             }
@@ -1600,7 +1620,11 @@ fn build_note_bundle(
                             entity: ids.next(),
                             page: page_id,
                             geom,
-                            rotation: sh.rotation,
+                            rotation: if matches!(sh.kind, ShapeKind::Ellipse) {
+                                0.0
+                            } else {
+                                sh.rotation
+                            },
                             color,
                             fill,
                             border,
@@ -1615,7 +1639,7 @@ fn build_note_bundle(
                             p.width,
                             p.rgba,
                             xf,
-                            true,
+                            false,
                             false
                         );
                     }
