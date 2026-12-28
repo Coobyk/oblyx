@@ -50,7 +50,7 @@ struct Args {
     #[arg(short = 'v', action = clap::ArgAction::Count)]
     verbose: u8,
 
-    /// Also render deleted (tombstoned) objects
+    /// Also render deleted (tombstoned) pages and objects
     #[arg(long)]
     include_deleted: bool,
 

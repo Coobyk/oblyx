@@ -46,6 +46,7 @@ pub struct Document {
     pub pages: Vec<PageSource>,
     pub attachments: HashMap<String, Arc<Vec<u8>>>,
     page_cfg: HashMap<String, PageCfg>,
+    page_states: HashMap<String, PageState>,
     /// Paper rectangles per background attachment, parsed once and shared
     /// across every page (backgrounds can be a 300 MB PDF).
     paper_cache: Mutex<HashMap<usize, Arc<PaperRects>>>,
@@ -235,11 +236,18 @@ impl Page {
 type PaperRects = Vec<(f32, f32, f32, f32, [f32; 3])>;
 /// Single-flight result of rasterizing one PDF page.
 type RasterCell = Arc<Mutex<Option<Arc<Vec<u8>>>>>;
-/// `(configs, page_cfgs)` as returned by [`parse_events`].
-type EventsIndex = (
-    HashMap<String, (String, Option<u64>)>,
-    HashMap<String, String>,
-);
+#[derive(Default)]
+struct EventsIndex {
+    configs: HashMap<String, (String, Option<u64>)>,
+    page_cfgs: HashMap<String, String>,
+    states: HashMap<String, PageState>,
+}
+
+#[derive(Default)]
+struct PageState {
+    order: Option<Vec<u8>>,
+    deleted: bool,
+}
 
 fn read_member<R: Read + Seek>(z: &mut ZipArchive<R>, name: &str) -> Result<Option<Vec<u8>>> {
     let mut file = match z.by_name(name) {
@@ -277,13 +285,9 @@ fn uuid_prev(u: &str) -> Option<String> {
     Some(format!("{head}-{prefix}{b:02X}"))
 }
 
-/// Returns `(configs, page_cfgs)`:
-/// - `configs`: config uuid -> (attachment uuid, 1-based page index in that
-///   attachment for PDF-imported notebooks)
-/// - `page_cfgs`: page uuid (minus one) -> config uuid
+// Replay page creation, moves and tombstones in event order.
 fn parse_events(raw: &[u8]) -> Result<EventsIndex> {
-    let mut configs: HashMap<String, (String, Option<u64>)> = HashMap::new();
-    let mut page_cfgs: HashMap<String, String> = HashMap::new();
+    let mut index = EventsIndex::default();
     for rec in records(raw)? {
         let f = parse(rec)?;
         if let Some(p2) = bytes_of(&f, 2)
@@ -293,21 +297,48 @@ fn parse_events(raw: &[u8]) -> Result<EventsIndex> {
                 bytes_of(&pf, 4).and_then(as_uuid),
             )
         {
-            configs.insert(ev.to_string(), (att.to_string(), varint_of(&pf, 5)));
+            index
+                .configs
+                .insert(ev.to_string(), (att.to_string(), varint_of(&pf, 5)));
         }
-        if let Some(p54) = bytes_of(&f, 54)
-            && let Ok(pf) = parse(p54)
-        {
-            let page = bytes_of(&pf, 2).and_then(as_uuid);
-            let cfg = bytes_of(&pf, 3)
-                .and_then(|m| parse(m).ok())
-                .and_then(|m| bytes_of(&m, 1).and_then(as_uuid));
-            if let (Some(p), Some(c)) = (page, cfg) {
-                page_cfgs.insert(p.to_string(), c.to_string());
+        for kind in [54, 55, 56] {
+            let Some(payload) = bytes_of(&f, kind).and_then(|b| parse(b).ok()) else {
+                continue;
+            };
+            let Some(page) = bytes_of(&payload, 2).and_then(as_uuid) else {
+                continue;
+            };
+            let state = index.states.entry(page.to_owned()).or_default();
+            if kind == 56 {
+                // Both plain booleans and wrapped booleans occur. An
+                // omitted default value restores a previously deleted page.
+                if let Some(raw) = bytes_of(&payload, 3) {
+                    if let Ok(flag) = parse(raw) {
+                        state.deleted = varint_of(&flag, 1).unwrap_or(0) != 0;
+                    }
+                } else {
+                    state.deleted = varint_of(&payload, 3).unwrap_or(0) != 0;
+                }
+                continue;
+            }
+            if kind == 54
+                && let Some(cfg) = bytes_of(&payload, 3)
+                    .and_then(|b| parse(b).ok())
+                    .and_then(|m| bytes_of(&m, 1).and_then(as_uuid))
+            {
+                index.page_cfgs.insert(page.to_owned(), cfg.to_owned());
+            }
+            let field = if kind == 54 { 4 } else { 3 };
+            if let Some(key) = bytes_of(&payload, field)
+                .and_then(|b| parse(b).ok())
+                .and_then(|m| bytes_of(&m, 1))
+                .filter(|k| !k.is_empty())
+            {
+                state.order = Some(key.to_vec());
             }
         }
     }
-    Ok((configs, page_cfgs))
+    Ok(index)
 }
 
 impl Document {
@@ -320,6 +351,7 @@ impl Document {
             pages: Vec::new(),
             attachments: HashMap::new(),
             page_cfg: HashMap::new(),
+            page_states: HashMap::new(),
             paper_cache: Mutex::new(HashMap::new()),
             pdf_docs: Mutex::new(HashMap::new()),
             pdf_temps: Mutex::new(HashMap::new()),
@@ -459,6 +491,28 @@ impl Document {
         n
     }
 
+    /// Select visible pages before applying display order. Keep the
+    /// original index order if any selected key is missing or ambiguous.
+    pub fn page_sources(&self, include_deleted: bool) -> Vec<&PageSource> {
+        let mut pages: Vec<_> = self
+            .pages
+            .iter()
+            .filter(|p| {
+                include_deleted || !self.page_states.get(&p.uuid).is_some_and(|s| s.deleted)
+            })
+            .collect();
+        let mut keys = HashSet::new();
+        if pages.iter().all(|p| {
+            self.page_states
+                .get(&p.uuid)
+                .and_then(|s| s.order.as_deref())
+                .is_some_and(|key| keys.insert(key))
+        }) {
+            pages.sort_by_key(|p| &self.page_states[&p.uuid].order);
+        }
+        pages
+    }
+
     pub fn open(path: &Path) -> Result<Document> {
         let data = std::fs::read(path).with_context(|| format!("open {}", path.display()))?;
         Self::load(&data)
@@ -534,14 +588,22 @@ impl Document {
         }
 
         let mut page_cfg: HashMap<String, PageCfg> = HashMap::new();
+        let mut page_states = HashMap::new();
         if let Some(raw) = index_events
-            && let Ok((configs, page_cfgs)) = parse_events(&raw)
+            && let Ok(EventsIndex {
+                configs,
+                page_cfgs,
+                mut states,
+            }) = parse_events(&raw)
         {
             for page in &pages {
                 let Some(prev) = uuid_prev(&page.uuid) else {
                     continue;
                 };
-                let Some(cfg) = page_cfgs.get(&prev) else {
+                if let Some(state) = states.remove(&prev).or_else(|| states.remove(&page.uuid)) {
+                    page_states.insert(page.uuid.clone(), state);
+                }
+                let Some(cfg) = page_cfgs.get(&prev).or_else(|| page_cfgs.get(&page.uuid)) else {
                     continue;
                 };
                 if let Some((att, pdf_page)) = configs.get(cfg) {
@@ -561,6 +623,7 @@ impl Document {
             pages,
             attachments,
             page_cfg,
+            page_states,
             paper_cache: Mutex::new(HashMap::new()),
             pdf_docs: Mutex::new(HashMap::new()),
             pdf_temps: Mutex::new(HashMap::new()),

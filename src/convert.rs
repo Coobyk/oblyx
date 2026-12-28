@@ -547,8 +547,8 @@ pub fn decode_pages_with(
 ) -> Result<Vec<Page>> {
     let filter_upper = filter.map(|f| f.to_ascii_uppercase());
     let sources: Vec<&PageSource> = doc
-        .pages
-        .iter()
+        .page_sources(include_deleted)
+        .into_iter()
         .filter(|p| match &filter_upper {
             Some(f) => p.uuid.to_ascii_uppercase().contains(f.as_str()),
             None => true,

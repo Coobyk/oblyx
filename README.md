@@ -105,7 +105,8 @@ When exporting a notebook to the same extension as its input, choose an output d
 `.goodnotes` files are ZIP archives (schema 35) containing a record stream per page.
 Strokes are stored as `bv41`-compressed `tpl` blobs; elements (images, frames,
 text, stickies, equations) are protobuf records paired with tombstone wrapper
-records. Deleted objects are skipped unless `--include-deleted` is given.
+records. Saved page moves are applied when every visible page has a unique order key.
+Deleted pages and objects are skipped unless `--include-deleted` is given.
 
 `.ntb` files are Notability cloud notebooks: ZIP archives containing a FlatBuffer
 `noteBundle`, metadata, indexes and content-addressed assets. See
