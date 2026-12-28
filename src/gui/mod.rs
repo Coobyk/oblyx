@@ -332,6 +332,7 @@ impl ConverterView {
             dpi,
             page,
             include_deleted: self.include_deleted,
+            use_pdf_page_sizes: false,
             true_black: self.true_black,
         };
         if let Err(err) = options.validate() {

@@ -782,7 +782,11 @@ fn fold_op(
                 // pages (the notebook's initial blank pages). Non-root pages
                 // keep their own background (or grid paper).
                 if let Some(target) = location_target
-                    && pages.iter().any(|p| p.id == target.id && p.root)
+                    && pages.iter().any(|p| {
+                        p.id == target.id
+                            && p.root
+                            && (p.asset_hash.is_none() || p.asset_hash == target.asset_hash)
+                    })
                 {
                     upsert_page(pages, target);
                 }

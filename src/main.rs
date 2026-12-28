@@ -54,6 +54,10 @@ struct Args {
     #[arg(long)]
     include_deleted: bool,
 
+    /// Use page sizes from a matching PDF next to a Goodnotes input for NTB export
+    #[arg(long)]
+    use_pdf_page_sizes: bool,
+
     /// Convert near-black pen ink (GoodNotes dark brown) to pure black
     #[arg(long)]
     true_black: bool,
@@ -80,6 +84,7 @@ fn run(args: &Args) -> Result<()> {
         dpi: args.dpi,
         page: args.page.clone(),
         include_deleted: args.include_deleted,
+        use_pdf_page_sizes: args.use_pdf_page_sizes,
         true_black: args.true_black,
     };
     options.validate()?;

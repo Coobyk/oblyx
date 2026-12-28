@@ -89,6 +89,16 @@ oblyx --true-black -f pdf notebook.goodnotes
 oblyx -f pdf --archive=converted.zip ~/GoodNotes/
 ```
 
+### Goodnotes paper sizes
+
+For NTB export, repeated copies of one PDF paper template get distinct page
+indices. If the template size differs from the writing canvas, place the
+matching PDF export beside the notebook and use
+`oblyx -f ntb --use-pdf-page-sizes -o out example.goodnotes`.
+Only dimensions are taken from `example.pdf`. The reference is ignored for
+ZIP members, page filters, missing or unreadable PDFs, and page count mismatches.
+Use a PDF in the same page order as the notebook.
+
 ### Output layout
 
 - **PDF**: `<output>/<stem>.pdf` — one multi-page file per notebook
