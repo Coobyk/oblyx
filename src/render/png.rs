@@ -145,16 +145,25 @@ fn draw_image(pm: &mut Pixmap, im: &ImageEl, bytes: &[u8], scale: f32) {
     }
     let pw = pm.width() as i32;
     let ph = pm.height() as i32;
-    let px_start = x0.floor() as i32;
-    let px_end = (x0 + dw).ceil() as i32;
-    let py_start = y0.floor() as i32;
-    let py_end = (y0 + dh).ceil() as i32;
+    let [left, top, right, bottom] = im.bounds();
+    let px_start = (left * scale).floor() as i32;
+    let px_end = (right * scale).ceil() as i32;
+    let py_start = (top * scale).floor() as i32;
+    let py_end = (bottom * scale).ceil() as i32;
     let data = pm.data_mut();
+    let (sin, cos) = im.rotation.sin_cos();
 
     for py in py_start.max(0)..py_end.min(ph) {
-        let fy = ((py as f32 + 0.5) - y0) / dh * sh as f32 - 0.5;
+        let dy = py as f32 + 0.5 - y0;
         for px in px_start.max(0)..px_end.min(pw) {
-            let fx = ((px as f32 + 0.5) - x0) / dw * sw as f32 - 0.5;
+            let dx = px as f32 + 0.5 - x0;
+            let u = (dx * cos + dy * sin) / dw;
+            let v = (-dx * sin + dy * cos) / dh;
+            if im.rotation != 0.0 && (!(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v)) {
+                continue;
+            }
+            let fx = u * sw as f32 - 0.5;
+            let fy = v * sh as f32 - 0.5;
             let s = sample_bilinear(&rgba, sw, sh, fx, fy);
             let a = s[3].clamp(0.0, 255.0);
             let idx = ((py as usize) * (pw as usize) + px as usize) * 4;
@@ -555,6 +564,7 @@ fn render_page_pixmap(page: &Page, doc: &Document, scale: f32) -> Result<Pixmap>
                     y: bg.y,
                     w: bg.w,
                     h: bg.h,
+                    rotation: 0.0,
                     from_frame: false,
                     bytes: None,
                 };

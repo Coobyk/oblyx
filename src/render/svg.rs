@@ -115,6 +115,15 @@ pub fn page_to_svg(page: &Page, doc: &Document, dpi: f32) -> String {
                     crate::vlog!(1, "asset {}: attachment missing, skipped", im.attachment);
                     continue;
                 };
+                if im.rotation != 0.0 {
+                    let _ = write!(
+                        s,
+                        "<g transform=\"rotate({} {} {})\">",
+                        im.rotation.to_degrees(),
+                        im.x,
+                        im.y
+                    );
+                }
                 push_image(
                     &mut s,
                     &bytes,
@@ -122,6 +131,9 @@ pub fn page_to_svg(page: &Page, doc: &Document, dpi: f32) -> String {
                     "asset",
                     &im.attachment,
                 );
+                if im.rotation != 0.0 {
+                    s.push_str("</g>");
+                }
             }
             Item::PdfBackground(bg) => {
                 // SVG cannot embed PDF content, so rasterize the background
