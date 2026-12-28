@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use sha2::{Digest, Sha512};
 
 use crate::doc::{Document, Item, PAGE_H, PAGE_W, Page, ShapeKind};
@@ -1351,6 +1351,7 @@ fn build_note_bundle(
     pages: &[Page],
     doc: &Document,
     hashes: &HashMap<String, [u8; 64]>,
+    assets: &HashMap<&str, &[u8]>,
     title: &str,
 ) -> (Vec<u8>, String, [u8; 16], u64, [u8; 16]) {
     let mut ids = EntityGen::new();
@@ -1669,9 +1670,7 @@ fn build_note_bundle(
                 Item::Image(im) => {
                     if let (Some(&hash), Some(bytes)) = (
                         hashes.get(&im.attachment),
-                        im.bytes
-                            .as_ref()
-                            .or_else(|| doc.attachments.get(&im.attachment)),
+                        assets.get(im.attachment.as_str()).copied(),
                     ) {
                         // Register the asset (pt=2) once per unique hash —
                         // native exports do this for every attachment.
@@ -1988,6 +1987,19 @@ fn sniff_asset(bytes: &[u8]) -> (&'static str, &'static str) {
     }
 }
 
+fn jp2_to_png(bytes: &[u8]) -> Result<Vec<u8>> {
+    let decoder = hayro_jpeg2000::Image::new(bytes, &Default::default())
+        .map_err(|e| anyhow::anyhow!("invalid JP2 header: {e}"))?;
+    // Bound the decoded raster before allocating it, including on wasm32.
+    if u64::from(decoder.width()) * u64::from(decoder.height()) > 64 * 1024 * 1024 {
+        anyhow::bail!("JPEG 2000 image exceeds 64 megapixels");
+    }
+    let image = image::DynamicImage::from_decoder(decoder)?;
+    let mut data = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut data, image::ImageFormat::Png)?;
+    Ok(data.into_inner())
+}
+
 /// Compute a 64-byte content hash (SHA-512).
 ///
 /// Notability uses SHA-512 of the asset content as the filename.
@@ -2010,7 +2022,7 @@ fn referenced_attachments(pages: &[Page], doc: &Document) -> Vec<(String, Arc<Ve
             return;
         }
         if let Some(bytes) = doc.attachments.get(key) {
-            let bytes = if sniff_asset(bytes).0 == "pdf" {
+            let bytes = if bytes.starts_with(b"%PDF") {
                 repair_pdf_boxes(bytes)
                     .map(Arc::new)
                     .unwrap_or_else(|| Arc::clone(bytes))
@@ -2115,7 +2127,27 @@ pub fn write_ntb(pages: &[Page], doc: &Document, title: &str, mut w: impl Write)
     // multi-hundred-MB asset. Aliased keys share one hash via their byte
     // pointer; distinct keys with identical bytes hash separately and are
     // deduplicated again by entry name below.
-    let atts = referenced_attachments(pages, doc);
+    let mut atts = referenced_attachments(pages, doc);
+    // Convert before hashing. The block metadata, asset name and ZIP entry
+    // must all describe the same encoded bytes.
+    for (_, bytes) in &mut atts {
+        if bytes.starts_with(b"\0\0\0\x0cjP  \r\n\x87\n") {
+            *bytes = Arc::new(jp2_to_png(bytes).context("convert JPEG 2000 attachment")?);
+        }
+        // The fallback in sniff_asset assumes PDF. Never emit a mislabeled
+        // asset that would cause the whole notebook to fail on import.
+        if sniff_asset(bytes).0 == "pdf"
+            && !bytes[..bytes.len().min(1024)]
+                .windows(5)
+                .any(|w| w == b"%PDF-")
+        {
+            anyhow::bail!("unsupported NTB attachment format");
+        }
+    }
+    let assets = atts
+        .iter()
+        .map(|(key, data)| (key.as_str(), data.as_slice()))
+        .collect();
     let mut uniq: Vec<&Arc<Vec<u8>>> = Vec::new();
     let mut seen_ptrs = HashSet::new();
     for (_, bytes) in &atts {
@@ -2134,7 +2166,7 @@ pub fn write_ntb(pages: &[Page], doc: &Document, title: &str, mut w: impl Write)
         .collect();
 
     let (bundle, title, _note_guid, _ts_ms, subject_id) =
-        build_note_bundle(pages, doc, &hashes, title);
+        build_note_bundle(pages, doc, &hashes, &assets, title);
     if bundle.len() as u64 > MOBILE_MAX_ENTRY {
         eprintln!(
             "warning: noteBundle is {} MiB; Notability's Android importer rejects entries over 64 MiB",

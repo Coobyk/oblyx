@@ -3171,6 +3171,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 
 [[package]]
+name = "hayro-jpeg2000"
+version = "0.3.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c75ab947623ef4ccaa7acf0579edf7cbb5a73838e3839a7be73335e522f433a1"
+dependencies = [
+ "image",
+ "moxcms",
+]
+
+[[package]]
 name = "heapless"
 version = "0.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4954,6 +4964,7 @@ dependencies = [
  "fontdue",
  "getrandom 0.4.3",
  "gpui-kit",
+ "hayro-jpeg2000",
  "image",
  "jpeg-decoder",
  "jpeg-encoder",
