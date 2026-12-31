@@ -2139,9 +2139,175 @@ fn find_bytes(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
     (from..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
 }
 
+/// Use the reference canvas for single-page templates and give repeated
+/// backgrounds distinct PDF page indices so Notability can group the run.
+fn prepare_repeated_backgrounds(
+    pages: &mut std::borrow::Cow<'_, [Page]>,
+    doc: &Document,
+    reference: Option<&crate::pdfinput::LoadedPdf>,
+) -> Option<Document> {
+    let mut layout = None;
+    let reference = reference.filter(|pdf| pdf.pages.len() == pages.len());
+    let reference_size =
+        |i| reference.and_then(|pdf| crate::pdfinput::page_size_of(pdf, i as u64 + 1));
+    let mut start = 0;
+    while start < pages.len() {
+        if pages[start].uuid.starts_with("ntb-") {
+            start += 1;
+            continue;
+        }
+        let Some(cfg) = doc.page_cfg().get(&pages[start].uuid) else {
+            start += 1;
+            continue;
+        };
+        let attachment = cfg.attachment.clone();
+        let same_background = |page: &Page| {
+            doc.page_cfg()
+                .get(&page.uuid)
+                .is_some_and(|cfg| cfg.attachment == attachment && cfg.pdf_page.unwrap_or(1) == 1)
+        };
+        if !same_background(&pages[start]) {
+            start += 1;
+            continue;
+        }
+        let size = reference_size(start);
+        let count = 1 + pages[start + 1..]
+            .iter()
+            .enumerate()
+            .take_while(|(i, page)| {
+                same_background(page)
+                    && match (size, reference_size(start + 1 + i)) {
+                        (Some((w, h)), Some((pw, ph))) => {
+                            (pw - w).abs() < 1.0 && (ph - h).abs() < 1.0
+                        }
+                        (None, None) => true,
+                        _ => false,
+                    }
+            })
+            .count();
+        let end = start + count;
+        let original_size = (
+            pages[start].width / crate::doc::GN_DPI_SCALE,
+            pages[start].height / crate::doc::GN_DPI_SCALE,
+        );
+        let (width, height) = size.unwrap_or(original_size);
+        let note_size = (NOTE_W, NOTE_W * height / width);
+        let needs_resize = size.is_some()
+            && ((original_size.0 - note_size.0).abs() > 0.5
+                || (original_size.1 - note_size.1).abs() > 0.5
+                || (original_size.0 - width).abs() > 0.5
+                || (original_size.1 - height).abs() > 0.5);
+        if (count > 1 || needs_resize)
+            && let Some(pdf) = doc
+                .attachments
+                .get(&attachment)
+                .and_then(|bytes| repeat_single_pdf_page(bytes, count, note_size))
+        {
+            let key = format!("__oblyx_canvas_background_{}", pages[start].uuid);
+            // Keep the original document intact for multi-format exports.
+            let output = layout.get_or_insert_with(|| {
+                let mut out = Document::empty();
+                out.attachments.clone_from(&doc.attachments);
+                for (id, cfg) in doc.page_cfg() {
+                    out.set_page_cfg(id, cfg.attachment.clone(), cfg.pdf_page);
+                }
+                out
+            });
+            output.insert_attachment(&key, pdf);
+            if size.is_some() {
+                for (i, page) in pages.to_mut()[start..end].iter_mut().enumerate() {
+                    let (pw, ph) = reference_size(start + i).unwrap_or((width, height));
+                    page.width = pw * crate::doc::GN_DPI_SCALE;
+                    page.height = ph * crate::doc::GN_DPI_SCALE;
+                }
+            }
+            for (i, page) in pages[start..end].iter().enumerate() {
+                output.set_page_cfg(&page.uuid, key.clone(), Some(i as u64 + 1));
+            }
+        }
+        start = end;
+    }
+    layout
+}
+
+fn repeat_single_pdf_page(bytes: &[u8], count: usize, size: (f32, f32)) -> Option<Vec<u8>> {
+    use lopdf::{Dictionary, Object, Stream};
+
+    let mut pdf = crate::pdfinput::load_pdf(bytes)?;
+    let pages = pdf.get_pages();
+    if pages.len() != 1 {
+        return None;
+    }
+    let page_id = *pages.get(&1)?;
+    if crate::pdfinput::page_rotate(&pdf, page_id) != 0 {
+        return None;
+    }
+    let [x0, y0, x1, y1] = crate::pdfinput::page_bbox_of(&pdf, page_id)?;
+    let mut page = pdf.get_dictionary(page_id).ok()?.clone();
+    let parent = page.get(b"Parent").ok()?.as_reference().ok()?;
+    let (width, height) = size;
+    if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+        return None;
+    }
+    let (sx, sy) = (width / (x1 - x0), height / (y1 - y0));
+    let before = pdf.add_object(Stream::new(
+        Dictionary::new(),
+        format!("q\n{sx} 0 0 {sy} {} {} cm\n", -x0 * sx, -y0 * sy).into_bytes(),
+    ));
+    let after = pdf.add_object(Stream::new(Dictionary::new(), b"\nQ\n".to_vec()));
+    let mut streams = vec![Object::Reference(before)];
+    streams.extend(
+        pdf.get_page_contents(page_id)
+            .into_iter()
+            .map(Object::Reference),
+    );
+    streams.push(Object::Reference(after));
+    page.set("Contents", streams);
+    for key in ["MediaBox", "CropBox", "TrimBox", "BleedBox", "ArtBox"] {
+        page.set(key, vec![0.into(), 0.into(), width.into(), height.into()]);
+    }
+    pdf.objects
+        .insert(page_id, Object::Dictionary(page.clone()));
+    let mut kids = vec![Object::Reference(page_id)];
+    for _ in 1..count {
+        kids.push(Object::Reference(pdf.add_object(page.clone())));
+    }
+    pdf.get_dictionary_mut(parent).ok()?.set("Kids", kids);
+    let mut ancestor = Some(parent);
+    for _ in 0..32 {
+        let Some(id) = ancestor else { break };
+        let dict = pdf.get_dictionary_mut(id).ok()?;
+        dict.set("Count", count as i64);
+        ancestor = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|obj| obj.as_reference().ok());
+    }
+    if ancestor.is_some() {
+        return None;
+    }
+    let mut output = Vec::new();
+    pdf.save_to(&mut output).ok()?;
+    Some(output)
+}
+
 /// Write a `.ntb` archive to `w`. `title` becomes the note's display name in
 /// Notability; empty falls back to `Note <timestamp>`.
-pub fn write_ntb(pages: &[Page], doc: &Document, title: &str, mut w: impl Write) -> Result<()> {
+pub fn write_ntb(pages: &[Page], doc: &Document, title: &str, w: impl Write) -> Result<()> {
+    write_with_reference(pages, doc, title, w, None)
+}
+
+pub(crate) fn write_with_reference(
+    pages: &[Page],
+    doc: &Document,
+    title: &str,
+    mut w: impl Write,
+    reference: Option<&crate::pdfinput::LoadedPdf>,
+) -> Result<()> {
+    let mut canvas = std::borrow::Cow::Borrowed(pages);
+    let layout = prepare_repeated_backgrounds(&mut canvas, doc, reference);
+    let doc = layout.as_ref().unwrap_or(doc);
+    let pages = canvas.as_ref();
     // SHA-512 each unique background attachment once — hashing per page is
     // quadratic on PDF-imported notebooks where every page shares one
     // multi-hundred-MB asset. Aliased keys share one hash via their byte

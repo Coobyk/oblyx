@@ -132,6 +132,7 @@ fn options(formats: &[Fmt], output: &Path, true_black: bool) -> ConvertOptions {
         dpi: 36.0,
         page: None,
         include_deleted: false,
+        use_pdf_page_sizes: false,
         true_black,
     }
 }

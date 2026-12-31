@@ -353,6 +353,8 @@ pub struct ConvertOptions {
     pub dpi: f32,
     pub page: Option<String>,
     pub include_deleted: bool,
+    /// Use the matching PDF export as a size reference for Goodnotes paper.
+    pub use_pdf_page_sizes: bool,
     /// Snap near-black pen colours (GoodNotes "black" is a warm dark brown,
     /// `#1e1b1b`) to pure black. Only near-neutral dark opaque ink is
     /// affected — navy, dark red and friends keep their hue.
@@ -367,6 +369,7 @@ impl Default for ConvertOptions {
             dpi: 144.0,
             page: None,
             include_deleted: false,
+            use_pdf_page_sizes: false,
             true_black: false,
         }
     }
@@ -613,6 +616,33 @@ pub fn convert_job_sink(
         pages
     };
 
+    // Resolve the reference before writing any sibling outputs.
+    let reference = if options.use_pdf_page_sizes
+        && job.member.is_none()
+        && !is_ntb(effective)
+        && options.page.is_none()
+        && job.targets.iter().any(|(fmt, _)| *fmt == Fmt::Ntb)
+    {
+        let path = job.file.with_extension("pdf");
+        if path.exists()
+            && job.targets.iter().any(|(_, target)| {
+                *target == path
+                    || (target.exists()
+                        && target
+                            .canonicalize()
+                            .ok()
+                            .is_some_and(|p| Some(p) == path.canonicalize().ok()))
+            })
+        {
+            bail!("choose a different output directory to avoid replacing the reference PDF");
+        }
+        std::fs::read(path)
+            .ok()
+            .and_then(|b| crate::pdfinput::load_pdf_full(&b))
+    } else {
+        None
+    };
+
     let scale = (options.dpi / 72.0).max(0.1);
     let mut written = 0usize;
 
@@ -685,7 +715,14 @@ pub fn convert_job_sink(
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or_default();
-                let bytes = crate::ntb_write::write_ntb_to_vec(&pages, &doc, title)?;
+                let mut bytes = Vec::new();
+                crate::ntb_write::write_with_reference(
+                    &pages,
+                    &doc,
+                    title,
+                    &mut bytes,
+                    reference.as_ref(),
+                )?;
                 sink.write(&job.root, path, bytes)?;
                 crate::vlog!(1, "{label}: wrote {}", path.display());
                 written += 1;

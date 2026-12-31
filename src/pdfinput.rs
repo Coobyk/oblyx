@@ -233,7 +233,7 @@ fn resolve<'a>(doc: &'a PdfDoc, obj: &'a Object) -> Option<&'a Object> {
     }
 }
 
-fn page_bbox_of(doc: &PdfDoc, page_id: ObjectId) -> Option<[f32; 4]> {
+pub(crate) fn page_bbox_of(doc: &PdfDoc, page_id: ObjectId) -> Option<[f32; 4]> {
     // CropBox/MediaBox may live on the page or be inherited from /Pages ancestors.
     let mut id = page_id;
     for _ in 0..32 {
@@ -282,7 +282,7 @@ fn box_of(doc: &PdfDoc, dict: &Dictionary, key: &[u8]) -> Option<[f32; 4]> {
     Some([n(&arr[0])?, n(&arr[1])?, n(&arr[2])?, n(&arr[3])?])
 }
 
-fn page_rotate(doc: &PdfDoc, page_id: ObjectId) -> i64 {
+pub(crate) fn page_rotate(doc: &PdfDoc, page_id: ObjectId) -> i64 {
     doc.get_dictionary(page_id)
         .ok()
         .and_then(|p| p.get(b"Rotate").ok())
