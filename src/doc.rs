@@ -1042,6 +1042,11 @@ fn resolve_connector(c: &ConnectorEl, boxes: &HashMap<String, [f32; 4]>) -> Opti
 }
 
 fn is_wrapper(keys: &[u32]) -> bool {
+    // Copied image wrappers carry both the original and local IDs,
+    // sometimes with additional provenance fields.
+    if [1, 2, 4, 7, 8, 9].iter().all(|n| keys.contains(n)) {
+        return true;
+    }
     keys.contains(&8)
         && keys
             .iter()
@@ -1061,7 +1066,18 @@ fn decode_content(
         return Ok(());
     }
     if keys.len() == 1 {
+        let before = items.len();
         decode_element(keys[0], rec, items, include_deleted, wrapper);
+        // A pasted image can refer to an ID from the source notebook.
+        // Prefer a resolvable placement ID, then try the local copy.
+        if keys[0] == 1
+            && let Some(Item::Image(image)) = items.get_mut(before)
+            && !attachments.contains_key(&image.attachment)
+            && let Some(local) = wrapper.and_then(|w| bytes_of(w, 7)).and_then(as_uuid)
+            && attachments.contains_key(local)
+        {
+            image.attachment = local.to_owned();
+        }
     }
     Ok(())
 }
