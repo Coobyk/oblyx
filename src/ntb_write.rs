@@ -736,6 +736,7 @@ fn write_create_block(
     y: f32,
     w: f32,
     h: f32,
+    rotation: f32,
     image: Option<&BlockImage>,
 ) -> usize {
     let op = write_op_table(fb, entity, ts_ms, PT_CREATE_BLOCK);
@@ -745,6 +746,9 @@ fn write_create_block(
         (3, FieldVal::Inline(sf_xy(x, y))),
         (6, FieldVal::Inline(sf_xy(w, h))),
     ];
+    if rotation != 0.0 {
+        fields.push((4, FieldVal::Inline(rotation.to_le_bytes().to_vec())));
+    }
     if image.is_some() {
         fields.push((10, FieldVal::Inline(vec![0; 4]))); // ImageAsset placeholder
     }
@@ -1139,6 +1143,7 @@ enum OpSpec<'a> {
         y: f32,
         w: f32,
         h: f32,
+        rotation: f32,
         image: Option<BlockImage>,
     },
     InsertText {
@@ -1239,6 +1244,7 @@ fn serialize_op(spec: &OpSpec, ts_ms: u64) -> (usize, Vec<u8>) {
             y,
             w,
             h,
+            rotation,
             image,
         } => write_create_block(
             &mut fb,
@@ -1250,6 +1256,7 @@ fn serialize_op(spec: &OpSpec, ts_ms: u64) -> (usize, Vec<u8>) {
             *y,
             *w,
             *h,
+            *rotation,
             image.as_ref(),
         ),
         OpSpec::InsertText {
@@ -1693,6 +1700,7 @@ fn build_note_bundle(
                             y: by,
                             w: im.w / xf.s,
                             h: im.h / xf.s,
+                            rotation: im.rotation,
                             image: Some(BlockImage {
                                 hash,
                                 file_name: format!("media.{ext}"),
@@ -2597,6 +2605,7 @@ mod tests {
                     y: 60.0,
                     w: 100.0,
                     h: 80.0,
+                    rotation: 0.0,
                     from_frame: false,
                     bytes: None,
                 }),

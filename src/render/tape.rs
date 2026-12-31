@@ -78,6 +78,7 @@ pub(crate) fn rasterize(
         y: y0 + dy,
         w: iw as f32 / scale,
         h: ih as f32 / scale,
+        rotation: 0.0,
         from_frame: false,
         bytes: Some(Arc::new(output.encode_png().ok()?)),
     })

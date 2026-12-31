@@ -165,10 +165,26 @@ pub struct ImageEl {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    /// Clockwise angle in radians about the top-left corner.
+    pub rotation: f32,
     pub from_frame: bool,
     /// Inline image data (e.g. a clipped tape overlay) when the bytes are not
     /// part of the shared document attachment map.
     pub bytes: Option<Arc<Vec<u8>>>,
+}
+
+impl ImageEl {
+    pub fn bounds(&self) -> [f32; 4] {
+        let (s, c) = self.rotation.sin_cos();
+        let dx = [0.0, c * self.w, -s * self.h, c * self.w - s * self.h];
+        let dy = [0.0, s * self.w, c * self.h, s * self.w + c * self.h];
+        [
+            self.x + dx.into_iter().fold(0.0, f32::min),
+            self.y + dy.into_iter().fold(0.0, f32::min),
+            self.x + dx.into_iter().fold(0.0, f32::max),
+            self.y + dy.into_iter().fold(0.0, f32::max),
+        ]
+    }
 }
 
 /// A page of a PDF attachment placed as a background on a notebook page.
@@ -697,6 +713,10 @@ impl Document {
         let parsed: Vec<Vec<Field<'_>>> = recs.iter().map(|r| parse(r)).collect::<Result<_>>()?;
 
         let mut items: Vec<Item> = Vec::new();
+        let order_images = parsed
+            .iter()
+            .any(|fields| matches!(fields.as_slice(), [f] if f.num == 1));
+        let mut layer_keys = Vec::new();
         let mut i = 0;
         while i < recs.len() {
             let keys = field_nums(&parsed[i]);
@@ -712,6 +732,7 @@ impl Document {
                     i += if paired { 2 } else { 1 };
                     continue;
                 }
+                let before = items.len();
                 decode_content(
                     next_keys.as_ref().unwrap(),
                     recs[i + 1],
@@ -720,6 +741,16 @@ impl Document {
                     Some(&parsed[i]),
                     &self.attachments,
                 )?;
+                if order_images {
+                    let kind = next_keys.as_ref().and_then(|keys| match keys.as_slice() {
+                        [1] => Some((1, 5)),
+                        [7] => Some((7, 7)),
+                        _ => None,
+                    });
+                    let key =
+                        kind.and_then(|(kind, field)| item_layer(&parsed[i + 1], kind, field));
+                    layer_keys.extend(std::iter::repeat_n(key, items.len() - before));
+                }
                 i += 2;
             } else {
                 decode_content(
@@ -730,8 +761,36 @@ impl Document {
                     None,
                     &self.attachments,
                 )?;
+                if order_images {
+                    layer_keys.resize(items.len(), None);
+                }
                 i += 1;
             }
+        }
+
+        if order_images {
+            // Keep unsupported layer types in their original slots. Sort
+            // images and ink using the layer ordinal from each content record.
+            let mut known: Vec<_> = layer_keys
+                .iter()
+                .enumerate()
+                .filter_map(|(i, key)| key.map(|z| (z, i)))
+                .collect();
+            known.sort_by_key(|&(z, _)| z);
+            let mut known = known.into_iter();
+            let mut pending: Vec<_> = items.into_iter().map(Some).collect();
+            items = layer_keys
+                .into_iter()
+                .enumerate()
+                .map(|(i, key)| {
+                    let source = if key.is_some() {
+                        known.next().unwrap().1
+                    } else {
+                        i
+                    };
+                    pending[source].take().unwrap()
+                })
+                .collect();
         }
 
         if let Some(si) = items.iter().position(|it| matches!(it, Item::Sticky(_))) {
@@ -1051,6 +1110,13 @@ fn is_wrapper(keys: &[u32]) -> bool {
         && keys
             .iter()
             .all(|k| matches!(k, 1 | 2 | 3 | 4 | 8 | 9 | 14 | 16 | 20 | 22 | 23))
+}
+
+fn item_layer(record: &[Field<'_>], kind: u32, field: u32) -> Option<u64> {
+    let payload = parse(bytes_of(record, kind)?).ok()?;
+    let zindex = parse(bytes_of(&payload, field)?).ok()?;
+    let ordinal = parse(bytes_of(&zindex, 1)?).ok()?;
+    varint_of(&ordinal, 1)
 }
 
 fn decode_content(
@@ -1544,12 +1610,31 @@ fn decode_placement(f: &[Field<'_>], items: &mut Vec<Item>) {
     if w <= 0.0 || h <= 0.0 {
         return;
     }
+    let actual = bytes_of(f, 3).and_then(|raw| {
+        let fields = parse(raw).ok()?;
+        let (cx, cy) = rect_xy(raw)?;
+        let (width, height) = rect_wh(raw)?;
+        let angle = num_as_u32(&fields, 3).map(f32_bits).unwrap_or(0.0);
+        if width <= 0.0 || height <= 0.0 || !angle.is_finite() {
+            return None;
+        }
+        let (s, c) = angle.sin_cos();
+        Some((
+            cx - (c * width - s * height) / 2.0,
+            cy - (s * width + c * height) / 2.0,
+            width,
+            height,
+            angle,
+        ))
+    });
+    let (x, y, w, h, rotation) = actual.unwrap_or((x, y, w, h, 0.0));
     items.push(Item::Image(ImageEl {
         attachment: att.to_string(),
         x,
         y,
         w,
         h,
+        rotation,
         from_frame: false,
         bytes: None,
     }));
@@ -1606,6 +1691,7 @@ fn decode_frame(f: &[Field<'_>], items: &mut Vec<Item>) {
         y,
         w,
         h,
+        rotation: 0.0,
         from_frame: true,
         bytes: None,
     }));

@@ -473,6 +473,7 @@ fn pdf_background_and_image_attachment_uuids_are_consistent() -> Result<()> {
                 y: 120.0,
                 w: 200.0,
                 h: 100.0,
+                rotation: 0.0,
                 from_frame: false,
                 bytes: None,
             }),

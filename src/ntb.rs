@@ -2245,10 +2245,20 @@ pub fn to_pages(doc: &NtbDocument, page_h: f32) -> Vec<Page> {
                     })
                 })
                 .collect();
+            // The folded reader stores images and ink separately. Place
+            // image blocks below annotations when reconstructing the page.
+            items.splice(
+                0..0,
+                np.blocks
+                    .iter()
+                    .filter(|b| b.kind == 1)
+                    .filter_map(|b| block_to_item(b, &mut text_state, &doc.note_text)),
+            );
             items.extend(np.shapes.iter().map(shape_to_item));
             items.extend(
                 np.blocks
                     .iter()
+                    .filter(|b| b.kind != 1)
                     .filter_map(|b| block_to_item(b, &mut text_state, &doc.note_text)),
             );
             // Notability's default paper style is an 18 pt grid. Pages that
@@ -2330,6 +2340,7 @@ fn block_to_item(b: &NtbBlock, text_emit: &mut TextEmit, note_text: &str) -> Opt
                 y: b.y,
                 w: b.w,
                 h: b.h,
+                rotation: b.rotation,
                 from_frame: false,
                 bytes: None,
             }))

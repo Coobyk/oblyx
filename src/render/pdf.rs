@@ -399,13 +399,21 @@ fn page_content(page: &Page, ctx: &Ctx) -> String {
                     continue;
                 };
                 s.push_str("q\n");
-                num(&mut s, im.w);
-                s.push_str(" 0 0 ");
-                num(&mut s, im.h);
-                s.push(' ');
-                num(&mut s, im.x);
-                s.push(' ');
-                num(&mut s, ph - im.y - im.h);
+                let (sin, cos) = im.rotation.sin_cos();
+                let matrix = [
+                    im.w * cos,
+                    -im.w * sin,
+                    im.h * sin,
+                    im.h * cos,
+                    im.x - im.h * sin,
+                    ph - im.y - im.h * cos,
+                ];
+                for (i, value) in matrix.into_iter().enumerate() {
+                    if i != 0 {
+                        s.push(' ');
+                    }
+                    num(&mut s, value);
+                }
                 let _ = write!(s, " cm\n/Im{obj} Do\nQ\n");
             }
             Item::Sticky(st) => {

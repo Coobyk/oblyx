@@ -151,31 +151,32 @@ fn stroke_content(obj_uuid: &str, stroke: &Stroke, clock: &[u8], ordinal: u64) -
 fn image_content(
     obj_uuid: &str,
     att_uuid: &str,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+    image: &crate::doc::ImageEl,
     clock: &[u8],
     ordinal: u64,
     format: u64,
 ) -> Vec<u8> {
+    let [left, top, right, bottom] = image.bounds();
     let mut pt_xy = Vec::new();
-    write_f32_field(&mut pt_xy, 1, x);
-    write_f32_field(&mut pt_xy, 2, y);
-    let mut pt_wh = Vec::new();
-    write_f32_field(&mut pt_wh, 1, w);
-    write_f32_field(&mut pt_wh, 2, h);
+    write_f32_field(&mut pt_xy, 1, left);
+    write_f32_field(&mut pt_xy, 2, top);
+    let mut frame_size = Vec::new();
+    write_f32_field(&mut frame_size, 1, right - left);
+    write_f32_field(&mut frame_size, 2, bottom - top);
     let mut frame = Vec::new();
     write_bytes_field(&mut frame, 1, &pt_xy);
-    write_bytes_field(&mut frame, 2, &pt_wh);
+    write_bytes_field(&mut frame, 2, &frame_size);
 
     let mut center = Vec::new();
-    write_f32_field(&mut center, 1, x + w * 0.5);
-    write_f32_field(&mut center, 2, y + h * 0.5);
+    write_f32_field(&mut center, 1, (left + right) / 2.0);
+    write_f32_field(&mut center, 2, (top + bottom) / 2.0);
+    let mut size = Vec::new();
+    write_f32_field(&mut size, 1, image.w);
+    write_f32_field(&mut size, 2, image.h);
     let mut actual = Vec::new();
     write_bytes_field(&mut actual, 1, &center);
-    write_bytes_field(&mut actual, 2, &pt_wh);
-    write_f32_field(&mut actual, 3, 0.0);
+    write_bytes_field(&mut actual, 2, &size);
+    write_f32_field(&mut actual, 3, image.rotation);
     let zindex = notes_zindex(ordinal);
 
     let mut inner = Vec::new();
@@ -518,9 +519,7 @@ fn encode_page(
                 let clock = ids.note_clock();
                 let att = remap_attachment(att_uuid_map, &img.attachment);
                 let format = att_format_map.get(&img.attachment).copied().unwrap_or(0);
-                let content = image_content(
-                    &uuid, att, img.x, img.y, img.w, img.h, &clock, ordinal, format,
-                );
+                let content = image_content(&uuid, att, img, &clock, ordinal, format);
                 emit_pair(&mut out, ids, &mut ordinal, content, &clock);
             }
             Item::Shape(sh) => {
