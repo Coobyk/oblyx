@@ -1,6 +1,8 @@
 use anyhow::{Result, bail};
 
 pub const STROKE_FORMAT: &str = "vuA(v)A(S(uu))A(S(uuuu))vA(f)";
+// Older Goodnotes strokes omit the trailing dash fields (vA(f)).
+const LEGACY_STROKE_FORMAT: &str = "vuA(v)A(S(uu))A(S(uuuu))";
 pub const VARWIDTH_FORMAT: &str =
     "vuA(v)A(S(uuuuu))A(S(uuuuuuuuuuu))A(S(uu))A(v)A(S(uu))A(S(uuuu))A(u)";
 pub const VECTOR_FORMAT: &str = "vA(v)A(u)A(u)A(v)A(v)A(u)A(u)A(u)A(u)A(v)";
@@ -158,7 +160,7 @@ pub struct StrokeGeometry {
 
 pub fn stroke_geometry(img: &[u8]) -> Result<Option<StrokeGeometry>> {
     let (fmt, values) = decode_tpl(img)?;
-    if fmt == STROKE_FORMAT {
+    if fmt == STROKE_FORMAT || fmt == LEGACY_STROKE_FORMAT {
         return Ok(standard_geometry(&values));
     }
     if fmt == VARWIDTH_FORMAT {
