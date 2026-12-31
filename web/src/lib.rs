@@ -169,8 +169,9 @@ fn open_doc(data: Vec<u8>) -> i32 {
         Ok(doc) => {
             // Background pages that SVG/PNG must rasterize through pdf.js.
             // PDF output embeds them as Form XObjects and ignores this list.
-            let jobs = doc.pdf_raster_jobs(doc.pages.iter().map(|p| p.uuid.as_str()));
-            let mut json = format!("{{\"pages\":{},\"jobs\":[", doc.pages.len());
+            let sources = doc.page_sources(false);
+            let jobs = doc.pdf_raster_jobs(sources.iter().map(|p| p.uuid.as_str()));
+            let mut json = format!("{{\"pages\":{},\"jobs\":[", sources.len());
             for (i, (att, page)) in jobs.iter().enumerate() {
                 if i > 0 {
                     json.push(',');
@@ -455,9 +456,10 @@ fn ensure_pages(doc: &Document) -> Result<Rc<Vec<Page>>, String> {
     if let Some(pages) = DECODED_PAGES.with(|p| p.borrow().clone()) {
         return Ok(pages);
     }
-    let total = doc.pages.len() as u32;
-    let mut pages = Vec::with_capacity(doc.pages.len());
-    for (i, src) in doc.pages.iter().enumerate() {
+    let sources = doc.page_sources(false);
+    let total = sources.len() as u32;
+    let mut pages = Vec::with_capacity(sources.len());
+    for (i, src) in sources.into_iter().enumerate() {
         match doc.decode_page(src, false) {
             Ok(page) => pages.push(page),
             Err(e) => return Err(format!("decode page {}: {e:#}", src.uuid)),
