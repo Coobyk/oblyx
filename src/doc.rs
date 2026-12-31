@@ -1343,7 +1343,7 @@ fn decode_shape_f9(
             push_f9_shape(items, ShapeKind::Polygon, pts, rgba, width);
         } else {
             items.push(Item::Path(PathEl {
-                points: smooth_open(&pts),
+                points: pts, // field 1 stores vertices, field 2 stores quadratic controls
                 head: None,
                 width,
                 rgba,
@@ -1716,36 +1716,72 @@ fn decode_shape_frame(f: &[Field<'_>], fill: [f32; 4], items: &mut Vec<Item>) {
 
     let mut points: Vec<[f32; 2]> = Vec::new();
     let mut ellipse: Option<([f32; 2], [f32; 2], f32)> = None;
-    if let Some(f4) = bytes_of(f, 4).and_then(|m| parse(m).ok()) {
-        for fld in f4.iter().filter(|x| x.num == 1) {
-            if let Wire::Bytes(b) = fld.wire {
-                let mut pushed = false;
-                if let Ok(inner) = parse(b) {
-                    for pf in inner.iter().filter(|x| x.num == 1) {
-                        if let Wire::Bytes(pb) = pf.wire
-                            && let Some(p) = point_of(pb)
-                        {
-                            points.push(p);
-                            pushed = true;
-                        }
+    // Each field 4 is one ordered section of the fill boundary.
+    // A single rectangle can consist of several open polylines.
+    for field in f.iter().filter(|field| field.num == 4) {
+        let Wire::Bytes(raw) = field.wire else {
+            continue;
+        };
+        let Ok(f4) = parse(raw) else { continue };
+        for part in f4.iter().filter(|part| matches!(part.num, 1 | 2)) {
+            let Wire::Bytes(raw) = part.wire else {
+                continue;
+            };
+            let Ok(inner) = parse(raw) else { continue };
+            let mut section: Vec<_> = inner
+                .iter()
+                .filter_map(|pf| {
+                    if let Wire::Bytes(pb) = pf.wire {
+                        point_of(pb)
+                    } else {
+                        None
                     }
-                }
-                if !pushed && let Some(p) = point_of(b) {
-                    points.push(p);
-                }
+                })
+                .collect();
+            if section.is_empty() {
+                section.extend(point_of(raw));
             }
+            if part.num == 2 {
+                section = smooth_open(&section);
+            }
+            points.extend(section);
         }
-        ellipse = bytes_of(&f4, 4).and_then(|m| parse(m).ok()).and_then(|m| {
-            let c = bytes_of(&m, 1).and_then(point_of)?;
-            let s = bytes_of(&m, 2).and_then(point_of)?;
-            let rot = num_as_u32(&m, 3)
-                .map(f32_bits)
-                .filter(|v| v.is_finite())
-                .unwrap_or(0.0);
-            Some((c, s, rot))
-        });
+        if let Some(raw) = bytes_of(&f4, 4) {
+            ellipse = parse(raw).ok().and_then(|m| {
+                let c = bytes_of(&m, 1).and_then(point_of)?;
+                let s = bytes_of(&m, 2).and_then(point_of)?;
+                let rot = num_as_u32(&m, 3)
+                    .map(f32_bits)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
+                Some((c, s, rot))
+            });
+        }
     }
 
+    // Field 2 is already in page coordinates. Field 4 still needs
+    // the translation from field 6, just like its companion ink.
+    let mut offset = [0.0; 2];
+    if let Some(delta) = bytes_of(f, 6).and_then(|b| parse(b).ok()) {
+        for (i, v) in offset.iter_mut().enumerate() {
+            *v = num_as_u32(&delta, i as u32 + 1)
+                .map(f32_bits)
+                .filter(|n| n.is_finite())
+                .unwrap_or(0.0);
+        }
+    }
+    for p in &mut points {
+        p[0] += offset[0];
+        p[1] += offset[1];
+    }
+    if let Some((c, _, _)) = &mut ellipse {
+        c[0] += offset[0];
+        c[1] += offset[1];
+    }
+    points.dedup();
+    if !points.is_empty() && points.len() < 3 {
+        return;
+    }
     let shape = if points.len() >= 3 {
         ShapeEl {
             kind: ShapeKind::Polygon,
